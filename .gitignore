@@ -1,0 +1,4 @@
+/target/
+/desktop/macos/.build/
+/dist/
+.DS_Store
