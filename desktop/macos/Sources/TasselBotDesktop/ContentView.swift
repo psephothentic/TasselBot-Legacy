@@ -1,5 +1,8 @@
 import SwiftUI
 
+// The Command Line Tools SDK can expose the State macro without its plugin.
+private typealias ViewState<Value> = SwiftUI.State<Value>
+
 private struct ObjectiveItem: Identifiable, Hashable {
     let id: String
     let request: String
@@ -8,15 +11,15 @@ private struct ObjectiveItem: Identifiable, Hashable {
 }
 
 struct ContentView: View {
-    @State private var objectives: [ObjectiveItem] = []
-    @State private var selectedObjective: ObjectiveItem?
-    @State private var draft = ""
-    @State private var connectionMessage = "Checking runtime connection…"
-    @State private var isConnected = false
-    @State private var isWorking = false
-    @State private var errorMessage: String?
-    @State private var events: [[String: Any]] = []
-    @State private var selectedRunStatus: String?
+    @ViewState private var objectives: [ObjectiveItem] = []
+    @ViewState private var selectedObjective: ObjectiveItem?
+    @ViewState private var draft = ""
+    @ViewState private var connectionMessage = "Checking runtime connection…"
+    @ViewState private var isConnected = false
+    @ViewState private var isWorking = false
+    @ViewState private var errorMessage: String?
+    @ViewState private var events: [[String: Any]] = []
+    @ViewState private var selectedRunStatus: String?
 
     var body: some View {
         NavigationSplitView {
@@ -74,15 +77,15 @@ struct ContentView: View {
                 if let selectedObjective {
                     selectedDetail(selectedObjective)
                 } else if objectives.isEmpty {
-                    ContentUnavailableView(
+                    emptyState(
                         isConnected ? "No objectives yet" : "Runtime unavailable",
                         systemImage: isConnected ? "checklist" : "point.3.connected.trianglepath.dotted",
-                        description: Text(isConnected
+                        description: isConnected
                             ? "Create an objective to start a durable TasselBot run."
-                            : "Start the local runtime, then refresh this window.")
+                            : "Start the local runtime, then refresh this window."
                     )
                 } else {
-                    ContentUnavailableView("Choose an objective", systemImage: "sidebar.left", description: Text("Select a task to inspect its run and activity."))
+                    emptyState("Choose an objective", systemImage: "sidebar.left", description: "Select a task to inspect its run and activity.")
                 }
                 Spacer(minLength: 0)
             }
@@ -95,6 +98,19 @@ struct ContentView: View {
         .task { refresh() }
         .onChange(of: selectedObjective?.id) { _ in
             if let selectedObjective { loadEvents(selectedObjective.runID) }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyState(_ title: String, systemImage: String, description: String) -> some View {
+        if #available(macOS 14, *) {
+            ContentUnavailableView(title, systemImage: systemImage, description: Text(description))
+        } else {
+            VStack(spacing: 8) {
+                Label(title, systemImage: systemImage).font(.headline)
+                Text(description).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
         }
     }
 

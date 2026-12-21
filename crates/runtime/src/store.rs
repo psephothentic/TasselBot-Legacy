@@ -2169,12 +2169,28 @@ mod tests {
     use super::*;
     use crate::policy::{PermitClaims, PermitSigner};
 
+    fn private_store_dir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn sqlite_database_symlink_is_rejected_without_modifying_its_target() {
         use std::os::unix::fs::symlink;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_store_dir();
         let target = directory.path().join("actual.sqlite3");
         drop(Store::open(&target).unwrap());
         let before = std::fs::read(&target).unwrap();
@@ -2198,7 +2214,7 @@ mod tests {
     }
 
     fn started_run() -> StartedRun {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_store_dir();
         let store = Store::open(directory.path().join("state.sqlite3")).unwrap();
         let (_, run) = store
             .create_objective(NewObjective {
@@ -2273,7 +2289,7 @@ mod tests {
 
     #[test]
     fn migrations_and_objective_state_survive_store_reopen() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_store_dir();
         let database = directory.path().join("state.sqlite3");
         let objective_id;
         let run_id;

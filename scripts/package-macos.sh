@@ -7,17 +7,29 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-app_bundle="$repo_root/dist/TasselBot.app"
+app_bundle="${TASSELBOT_APP_BUNDLE:-$repo_root/dist/TasselBot.app}"
+rust_build_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+swift_args=(--package-path "$repo_root/desktop/macos" -c release)
+if [[ -n "${TASSELBOT_SWIFT_BUILD_DIR:-}" ]]; then
+  swift_args+=(--scratch-path "$TASSELBOT_SWIFT_BUILD_DIR"
+    --cache-path "$TASSELBOT_SWIFT_BUILD_DIR/cache"
+    --config-path "$TASSELBOT_SWIFT_BUILD_DIR/config"
+    --security-path "$TASSELBOT_SWIFT_BUILD_DIR/security"
+    --manifest-cache local)
+fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" --release -p tasselbot-runtime -p tasselbot-cli
-swift build --package-path "$repo_root/desktop/macos" -c release
+cargo build --locked --manifest-path "$repo_root/Cargo.toml" --release -p tasselbot-runtime -p tasselbot-cli
+swift build "${swift_args[@]}"
+swift_bin_dir="$(swift build "${swift_args[@]}" --show-bin-path)"
 
-rm -rf "$app_bundle"
-mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources"
-cp "$repo_root/desktop/macos/.build/release/TasselBotDesktop" "$app_bundle/Contents/MacOS/TasselBotDesktop"
-cp "$repo_root/target/release/tasselbot-runtime" "$app_bundle/Contents/MacOS/tasselbot-runtime"
-cp "$repo_root/target/release/tasselbotctl" "$app_bundle/Contents/MacOS/tasselbotctl"
-cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
+mkdir -p "$(dirname "$app_bundle")"
+staged_bundle="$(mktemp -d "$(dirname "$app_bundle")/.TasselBot.app.XXXXXX")"
+trap 'rm -rf -- "$staged_bundle"' EXIT
+mkdir -p "$staged_bundle/Contents/MacOS" "$staged_bundle/Contents/Resources"
+cp "$swift_bin_dir/TasselBotDesktop" "$staged_bundle/Contents/MacOS/TasselBotDesktop"
+cp "$rust_build_dir/release/tasselbot-runtime" "$staged_bundle/Contents/MacOS/tasselbot-runtime"
+cp "$rust_build_dir/release/tasselbotctl" "$staged_bundle/Contents/MacOS/tasselbotctl"
+cat > "$staged_bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,4 +46,14 @@ cat > "$app_bundle/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+plutil -lint "$staged_bundle/Contents/Info.plist"
+if [[ -L "$app_bundle" ]] || { [[ -e "$app_bundle" ]] &&
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app_bundle/Contents/Info.plist" 2>/dev/null)" != "com.tasselbot.desktop" ]]; }; then
+  echo "Refusing to replace an unrelated bundle at $app_bundle" >&2
+  exit 1
+fi
+if [[ -d "$app_bundle" ]]; then
+  rm -rf -- "$app_bundle"
+fi
+mv -- "$staged_bundle" "$app_bundle"
 echo "Packaged unsigned development bundle: $app_bundle"

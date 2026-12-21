@@ -34,7 +34,7 @@ async fn wait_for_runtime(client: &IpcClient) {
 async fn objective_dispatch_pause_crash_restart_resume_and_complete_over_ipc() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
@@ -196,7 +196,7 @@ async fn objective_dispatch_pause_crash_restart_resume_and_complete_over_ipc() {
 async fn ipc_rejects_unsupported_versions_and_malformed_envelopes_predictably() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
@@ -233,7 +233,7 @@ async fn ipc_rejects_unsupported_versions_and_malformed_envelopes_predictably() 
 async fn ipc_bounds_incomplete_oversized_disconnected_and_concurrent_requests() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
@@ -303,7 +303,7 @@ async fn ipc_bounds_incomplete_oversized_disconnected_and_concurrent_requests() 
 async fn approval_is_bound_to_one_action_and_requires_no_repeat_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
@@ -367,7 +367,7 @@ async fn approval_is_bound_to_one_action_and_requires_no_repeat_prompt() {
 async fn background_policy_recovers_authorized_run_and_disabling_it_pauses() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
@@ -615,7 +615,7 @@ async fn restart_reconciles_durable_dispatch_boundaries_without_blind_reexecutio
 
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().join("data");
-    let socket_path = directory.path().join("runtime.sock");
+    let socket_path = directory.path().join("run/runtime.sock");
     let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
     let client = IpcClient::new(&paths);
     let mut runtime = start_runtime(&data_dir, &socket_path);
