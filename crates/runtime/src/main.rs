@@ -7,12 +7,16 @@ struct Args {
     data_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     socket_path: Option<PathBuf>,
+    model_config: Option<PathBuf>,
+    list_models: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut data_dir = None;
     let mut runtime_dir = None;
     let mut socket_path = None;
+    let mut model_config = None;
+    let mut list_models = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,9 +33,17 @@ fn parse_args() -> Result<Args, String> {
                     args.next().ok_or("--socket-path needs a path")?,
                 ));
             }
+            "--model-config" => {
+                model_config = Some(PathBuf::from(
+                    args.next().ok_or("--model-config needs a path")?,
+                ));
+            }
+            "--list-models" => {
+                list_models = Some(args.next().ok_or("--list-models needs a connection ID")?);
+            }
             "--help" | "-h" => {
                 println!(
-                    "tasselbot-runtime [--data-dir PATH] [--runtime-dir PATH] [--socket-path PATH]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
+                    "tasselbot-runtime [--data-dir PATH] [--runtime-dir PATH] [--socket-path PATH] [--model-config PATH] [--list-models CONNECTION]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
                 );
                 std::process::exit(0);
             }
@@ -42,6 +54,8 @@ fn parse_args() -> Result<Args, String> {
         data_dir,
         runtime_dir,
         socket_path,
+        model_config,
+        list_models,
     })
 }
 
@@ -56,9 +70,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = parse_args().map_err(std::io::Error::other)?;
+    let model = args
+        .model_config
+        .as_deref()
+        .map(tasselbot_runtime::model_framework::ModelFramework::from_file)
+        .transpose()?;
+    if let Some(connection) = args.list_models {
+        let model = model.ok_or("--list-models requires --model-config")?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&model.discover(&connection).await?)?
+        );
+        return Ok(());
+    }
     let paths =
         RuntimePaths::resolve_with_runtime_dir(args.data_dir, args.runtime_dir, args.socket_path)?;
-    let runtime = Arc::new(Runtime::open(paths)?);
-    ipc::serve(runtime).await?;
+    let mut runtime = Runtime::open(paths)?;
+    if let Some(model) = model {
+        runtime = runtime.with_model(Arc::new(model));
+    }
+    ipc::serve(Arc::new(runtime)).await?;
     Ok(())
 }

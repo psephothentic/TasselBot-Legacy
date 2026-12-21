@@ -4,6 +4,7 @@ pub mod client;
 pub mod domain;
 pub mod error;
 pub mod ipc;
+pub mod model_framework;
 pub mod model_provider;
 pub mod paths;
 pub mod policy;

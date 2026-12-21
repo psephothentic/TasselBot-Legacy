@@ -128,6 +128,16 @@ fn now() -> u64 {
 }
 
 impl State {
+    fn charge_usage(&mut self, usage: &ModelUsage) {
+        let tokens = usage.total_tokens.unwrap_or(0).max(
+            usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.output_tokens.unwrap_or(0)),
+        );
+        self.tokens = self.tokens.saturating_add(tokens);
+    }
+
     fn ready(&self) -> Vec<usize> {
         if self.plan.is_empty() {
             return (0..self.markers.len())
@@ -326,19 +336,32 @@ impl Runtime {
                 | ModelProviderError::RateLimited
                 | ModelProviderError::Unavailable(_),
             ) => return Ok(Err(ModelFailure::Retry("transient provider failure"))),
+            Err(ModelProviderError::InvalidStructuredOutput { usage }) => {
+                state.charge_usage(&usage);
+                self.store.record_agent(
+                    run,
+                    state,
+                    "agent.model_finished",
+                    json!({"request_id": id, "finish": "invalid_structured_output",
+                        "usage": usage, "total": state.tokens}),
+                )?;
+                return Ok(Err(
+                    if state.tokens >= state.limits.tokens
+                        || usage.output_tokens.is_some_and(|n| n > max_output as u64)
+                    {
+                        ModelFailure::Stop("token budget exhausted")
+                    } else {
+                        ModelFailure::Retry("invalid model output")
+                    },
+                ));
+            }
             Err(ModelProviderError::InvalidResponse(_)) => {
                 return Ok(Err(ModelFailure::Retry("invalid model output")));
             }
             Err(_) => return Ok(Err(ModelFailure::Stop("provider rejected request"))),
         };
         let usage = &answer.usage;
-        let tokens = usage.total_tokens.unwrap_or(0).max(
-            usage
-                .input_tokens
-                .unwrap_or(0)
-                .saturating_add(usage.output_tokens.unwrap_or(0)),
-        );
-        state.tokens = state.tokens.saturating_add(tokens);
+        state.charge_usage(usage);
         let model = caps
             .model_ids
             .iter()
@@ -348,7 +371,7 @@ impl Runtime {
             state,
             "agent.model_finished",
             json!({"request_id": id, "model": model, "finish": answer.finish_reason,
-                "usage": usage, "total": state.tokens}),
+                "usage": usage, "total": state.tokens, "metadata": answer.metadata}),
         )?;
         if answer.finish_reason == ModelFinishReason::TokenLimit {
             return Ok(Err(ModelFailure::Stop("provider output limit reached")));
