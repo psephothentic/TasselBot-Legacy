@@ -2,7 +2,7 @@ use crate::domain::{
     DEMO_CAPABILITY, DEMO_TOOL_ID, LOCAL_OWNER_ID, demo_target, validate_objective,
 };
 use crate::error::{Result, RuntimeError};
-use crate::paths::{RuntimePaths, load_or_create_secret};
+use crate::paths::{RuntimeOwnership, RuntimePaths, ensure_private_dir, load_or_create_secret};
 use crate::policy::{
     ActionAuthorizationRequest, PermitClaims, PermitDraft, PermitSigner, PolicyBroker,
     PolicyDecision, SignedPermit, canonical_demo_args, demo_preview,
@@ -14,7 +14,7 @@ use crate::store::{AuthorizationScope, NewDispatchIntent, NewObjective, PermitRe
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tasselbot_protocol::{
     DispatchIntentRecord, DispatchResultRecord, DispatchStatus, PROTOCOL_VERSION, Request,
@@ -25,18 +25,20 @@ use uuid::Uuid;
 pub struct Runtime {
     store: Arc<Store>,
     paths: RuntimePaths,
+    _ownership: RuntimeOwnership,
     instance_id: String,
     auth_token: String,
     policy: PolicyBroker,
     provider: Arc<dyn ExecutionProvider>,
     started_at: Instant,
     stopping: AtomicBool,
-    operation_lock: tokio::sync::Mutex<()>,
+    activated: AtomicBool,
 }
 
 impl Runtime {
     pub fn open(paths: RuntimePaths) -> Result<Self> {
-        paths.prepare()?;
+        let ownership = paths.acquire_ownership()?;
+        ensure_private_dir(&paths.artifacts_dir)?;
         let auth = load_or_create_secret(&paths.auth_token_path, 32)?;
         let permit_key = load_or_create_secret(&paths.permit_key_path, 32)?;
         let store = Arc::new(Store::open(&paths.database_path)?);
@@ -45,38 +47,50 @@ impl Runtime {
             paths.artifacts_dir.clone(),
             signer.clone(),
         ));
-        let runtime = Self {
+        Ok(Self {
             store: store.clone(),
             paths,
+            _ownership: ownership,
             instance_id: Uuid::new_v4().to_string(),
             auth_token: hex::encode(auth),
             policy: PolicyBroker::new(store.clone(), signer),
             provider,
             started_at: Instant::now(),
             stopping: AtomicBool::new(false),
-            operation_lock: tokio::sync::Mutex::new(()),
-        };
-        runtime.recover_after_restart()?;
-        Ok(runtime)
+            activated: AtomicBool::new(false),
+        })
+    }
+
+    /// Listener startup calls activation only after the socket is bound. The
+    /// directory ownership locks are already held from construction onward.
+    pub async fn activate(&self) -> Result<()> {
+        if self
+            .activated
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        if let Err(error) = self.recover_after_restart().await {
+            self.activated.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }
 
-    pub fn auth_token(&self) -> &str {
-        &self.auth_token
-    }
-
-    pub fn paths(&self) -> &RuntimePaths {
-        &self.paths
+    pub(crate) fn socket_path(&self) -> &std::path::Path {
+        &self.paths.socket_path
     }
 
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
 
-    pub async fn handle(&self, envelope: RequestEnvelope) -> ResponseEnvelope {
+    pub(crate) async fn handle(&self, envelope: RequestEnvelope) -> ResponseEnvelope {
         let request_id = envelope.request_id.clone();
         if request_id.trim().is_empty() || request_id.len() > 128 {
             return ResponseEnvelope::failure(
@@ -111,8 +125,30 @@ impl Runtime {
                 },
             );
         }
-        let _guard = self.operation_lock.lock().await;
-        match self.dispatch_request(&envelope.request, &request_id) {
+        if self.is_stopping()
+            && !matches!(
+                &envelope.request,
+                Request::Health
+                    | Request::ProtocolVersion
+                    | Request::RuntimeStatus
+                    | Request::ListObjectives { .. }
+                    | Request::GetObjective { .. }
+                    | Request::GetRun { .. }
+                    | Request::ListRuns { .. }
+                    | Request::ListEvents { .. }
+                    | Request::Shutdown
+            )
+        {
+            return ResponseEnvelope::failure(
+                request_id,
+                WireError {
+                    code: tasselbot_protocol::ErrorCode::RuntimeUnavailable,
+                    message: "runtime is shutting down and will not accept new work".into(),
+                    retryable: true,
+                },
+            );
+        }
+        match self.dispatch_request(&envelope.request, &request_id).await {
             Ok(response) => ResponseEnvelope::success(request_id, response),
             Err(error) => ResponseEnvelope::failure(request_id, error.to_wire()),
         }
@@ -122,7 +158,7 @@ impl Runtime {
         self.auth_token.as_bytes().ct_eq(actual.as_bytes()).into()
     }
 
-    fn dispatch_request(&self, request: &Request, request_id: &str) -> Result<Response> {
+    async fn dispatch_request(&self, request: &Request, request_id: &str) -> Result<Response> {
         match request {
             Request::Health => Ok(Response::Health {
                 runtime_version: env!("CARGO_PKG_VERSION").into(),
@@ -197,27 +233,17 @@ impl Runtime {
                 run: self.store.start_run(run_id, &self.instance_id)?,
             }),
             Request::PauseRun { run_id } => {
-                for intent in self.store.list_dispatching()? {
-                    if intent.record.run_id == *run_id {
-                        let _ = self.provider.interrupt(&intent.record.dispatch_id);
-                    }
-                }
-                Ok(Response::CommandAccepted {
-                    run: self.store.pause_run(run_id)?,
-                })
+                let (run, dispatch_ids) = self.store.pause_run_with_interrupts(run_id)?;
+                self.interrupt_dispatches(dispatch_ids).await;
+                Ok(Response::CommandAccepted { run })
             }
             Request::ResumeRun { run_id } => Ok(Response::CommandAccepted {
-                run: self.store.resume_run(run_id, &self.instance_id)?,
+                run: self.resume_run(run_id).await?,
             }),
             Request::CancelRun { run_id } => {
-                for intent in self.store.list_dispatching()? {
-                    if intent.record.run_id == *run_id {
-                        let _ = self.provider.interrupt(&intent.record.dispatch_id);
-                    }
-                }
-                Ok(Response::CommandAccepted {
-                    run: self.store.cancel_run(run_id)?,
-                })
+                let (run, dispatch_ids) = self.store.cancel_run_with_interrupts(run_id)?;
+                self.interrupt_dispatches(dispatch_ids).await;
+                Ok(Response::CommandAccepted { run })
             }
             Request::GrantCapability {
                 run_id,
@@ -263,23 +289,26 @@ impl Runtime {
                 step_id,
                 call_id,
                 message,
-            } => self.execute_demo_action(run_id, step_id, call_id, message),
+            } => {
+                self.execute_demo_action(run_id, step_id, call_id, message)
+                    .await
+            }
             Request::CompleteRun { run_id } => Ok(Response::CommandAccepted {
                 run: self.store.complete_run(run_id)?,
             }),
             Request::SetBackgroundExecution { enabled } => {
-                self.store.set_background_execution(*enabled)?;
+                let dispatch_ids = self.store.set_background_execution(*enabled)?;
+                self.interrupt_dispatches(dispatch_ids).await;
                 Ok(Response::BackgroundExecution { enabled: *enabled })
             }
             Request::Shutdown => {
-                self.store.shutdown()?;
-                self.stopping.store(true, Ordering::Release);
+                self.graceful_shutdown().await?;
                 Ok(Response::ShutdownAccepted)
             }
         }
     }
 
-    fn execute_demo_action(
+    async fn execute_demo_action(
         &self,
         run_id: &str,
         step_id: &str,
@@ -307,10 +336,7 @@ impl Runtime {
                 ));
             }
             match existing.record.status {
-                DispatchStatus::Completed
-                | DispatchStatus::Failed
-                | DispatchStatus::NotStarted
-                | DispatchStatus::Unknown => {
+                DispatchStatus::Completed | DispatchStatus::Failed | DispatchStatus::NotStarted => {
                     let result = self
                         .store
                         .get_dispatch_result(&existing.record.dispatch_id)?;
@@ -319,8 +345,8 @@ impl Runtime {
                         result,
                     });
                 }
-                DispatchStatus::Dispatching => {
-                    let result = self.reconcile_dispatch(&existing.record)?;
+                DispatchStatus::Dispatching | DispatchStatus::Unknown => {
+                    let result = self.reconcile_dispatch(&existing.record).await?;
                     let refreshed = self
                         .store
                         .get_dispatch_by_key(run_id, step_id, call_id)?
@@ -462,13 +488,37 @@ impl Runtime {
             &self.instance_id,
             run.fencing_token,
         )?;
+        let current_run = self.store.get_run(run_id)?;
+        if self.is_stopping()
+            || current_run.as_ref().is_none_or(|run| {
+                run.status != RunStatus::Running
+                    || run.worker_id.as_deref() != Some(self.instance_id.as_str())
+                    || run.fencing_token != claimed.record.fencing_token
+            })
+        {
+            let result = self.store.persist_dispatch_result(
+                &claimed.record.dispatch_id,
+                DispatchStatus::NotStarted,
+                "not_started",
+                json!({"reason": "run was paused, cancelled, or stopping before provider start"}),
+            )?;
+            let refreshed = self
+                .store
+                .get_dispatch_by_key(run_id, step_id, call_id)?
+                .ok_or_else(|| RuntimeError::Internal("interrupted dispatch disappeared".into()))?;
+            return Ok(Response::Dispatch {
+                intent: refreshed.record,
+                result: Some(result),
+            });
+        }
         let permit = permit_from_stored(&claimed);
-        let result = match self.provider.execute(AuthorizedExecution {
+        let execution = self.provider.execute(AuthorizedExecution {
             intent: claimed.record.clone(),
             permit,
             message: message.to_string(),
             args_json,
-        }) {
+        });
+        let result = match execution.await {
             Ok(result) => self.store.persist_dispatch_result(
                 &claimed.record.dispatch_id,
                 result.outcome,
@@ -492,8 +542,17 @@ impl Runtime {
         })
     }
 
-    fn reconcile_dispatch(&self, intent: &DispatchIntentRecord) -> Result<DispatchResultRecord> {
-        let (outcome, effect_state, output) = match self.provider.reconcile(intent) {
+    async fn reconcile_dispatch(
+        &self,
+        intent: &DispatchIntentRecord,
+    ) -> Result<DispatchResultRecord> {
+        let reconciliation =
+            tokio::time::timeout(Duration::from_secs(2), self.provider.reconcile(intent))
+                .await
+                .unwrap_or_else(|_| {
+                    Reconciliation::Unknown(json!({"reason": "provider reconciliation timed out"}))
+                });
+        let (outcome, effect_state, output) = match reconciliation {
             Reconciliation::Confirmed(output) => (DispatchStatus::Completed, "confirmed", output),
             Reconciliation::NotStarted(output) => {
                 (DispatchStatus::NotStarted, "not_started", output)
@@ -504,18 +563,54 @@ impl Runtime {
             .persist_dispatch_result(&intent.dispatch_id, outcome, effect_state, output)
     }
 
-    fn recover_after_restart(&self) -> Result<()> {
-        for intent in self.store.list_dispatching()? {
-            self.reconcile_dispatch(&intent.record)?;
+    async fn resume_run(&self, run_id: &str) -> Result<tasselbot_protocol::RunRecord> {
+        for intent in self.store.list_reconcilable()? {
+            if intent.record.run_id == run_id {
+                self.reconcile_dispatch(&intent.record).await?;
+            }
+        }
+        self.store.resume_run(run_id, &self.instance_id)
+    }
+
+    async fn interrupt_dispatches(&self, dispatch_ids: Vec<String>) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for dispatch_id in dispatch_ids {
+            let provider = self.provider.clone();
+            tasks.spawn(async move {
+                let _ = provider.interrupt(&dispatch_id).await;
+            });
+        }
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(Duration::from_millis(500), drain)
+            .await
+            .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    async fn recover_after_restart(&self) -> Result<()> {
+        for intent in self.store.list_reconcilable()? {
+            self.reconcile_dispatch(&intent.record).await?;
         }
         let background_enabled = self.store.background_execution_enabled()?;
         self.store
             .recover_after_restart(&self.instance_id, background_enabled)
     }
 
-    pub fn graceful_shutdown(&self) -> Result<()> {
-        self.store.shutdown()?;
-        self.stopping.store(true, Ordering::Release);
+    pub async fn graceful_shutdown(&self) -> Result<()> {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let dispatch_ids = match self.store.shutdown() {
+            Ok(dispatch_ids) => dispatch_ids,
+            Err(error) => {
+                self.stopping.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        self.interrupt_dispatches(dispatch_ids).await;
         Ok(())
     }
 
@@ -542,5 +637,439 @@ fn permit_from_stored(stored: &crate::store::StoredDispatch) -> SignedPermit {
             expires_at: stored.permit_expires_at.clone(),
         },
         signature: stored.permit_signature.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{InterruptResult, ProviderCapabilities, ProviderFuture, ProviderResult};
+    use std::sync::atomic::AtomicUsize;
+    use tasselbot_protocol::{DispatchStatus, Request};
+    use tokio::sync::Notify;
+
+    async fn call(runtime: &Runtime, request: Request) -> Response {
+        let response = runtime
+            .handle(RequestEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                auth_token: runtime.auth_token.clone(),
+                request,
+            })
+            .await;
+        response.response.expect("request should succeed")
+    }
+
+    #[tokio::test]
+    async fn opening_runtime_does_not_recover_until_listener_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        crate::paths::ensure_private_dir(&data_dir).unwrap();
+        let database = data_dir.join("state.sqlite3");
+        let store = Store::open(&database).unwrap();
+        let (_, run) = store
+            .create_objective(NewObjective {
+                client_request_id: "pre-listener-recovery".into(),
+                owner_id: LOCAL_OWNER_ID.into(),
+                agent_id: "agent-default".into(),
+                request: "Recover only after listener setup".into(),
+                success_conditions: vec!["The lease is fenced".into()],
+                background_authorized: false,
+            })
+            .unwrap();
+        let previous_worker = "previous-runtime";
+        store.start_run(&run.id, previous_worker).unwrap();
+        drop(store);
+
+        let paths = RuntimePaths::resolve(
+            Some(data_dir.clone()),
+            Some(directory.path().join("run/runtime.sock")),
+        )
+        .unwrap();
+        let runtime = Runtime::open(paths).unwrap();
+        let before = runtime.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(before.status, RunStatus::Running);
+        assert_eq!(before.worker_id.as_deref(), Some(previous_worker));
+        let lease_count: i64 = rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM worker_leases WHERE run_id = ?1",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lease_count, 1);
+
+        runtime.activate().await.unwrap();
+        let after = runtime.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, RunStatus::Paused);
+        assert!(after.worker_id.is_none());
+        let lease_count: i64 = rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM worker_leases WHERE run_id = ?1",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lease_count, 0);
+    }
+
+    #[tokio::test]
+    async fn competing_runtime_cannot_modify_active_durable_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        let paths = RuntimePaths::resolve(
+            Some(data_dir.clone()),
+            Some(directory.path().join("active/runtime.sock")),
+        )
+        .unwrap();
+        let runtime = Runtime::open(paths).unwrap();
+        runtime.activate().await.unwrap();
+        let (objective, run) = match call(
+            &runtime,
+            Request::CreateObjective {
+                agent_id: "agent-default".into(),
+                request: "Protect the active runtime state".into(),
+                success_conditions: vec!["The dispatch remains stable".into()],
+                background_authorized: false,
+            },
+        )
+        .await
+        {
+            Response::ObjectiveCreated { objective, run } => (objective, run),
+            other => panic!("unexpected response: {other:?}"),
+        };
+        call(
+            &runtime,
+            Request::StartRun {
+                run_id: run.id.clone(),
+            },
+        )
+        .await;
+        call(
+            &runtime,
+            Request::GrantCapability {
+                run_id: run.id.clone(),
+                capability: DEMO_CAPABILITY.into(),
+                resource_scope: demo_target(&run.id),
+                ttl_seconds: 600,
+            },
+        )
+        .await;
+        let action = Request::ExecuteDemoAction {
+            run_id: run.id.clone(),
+            step_id: "ownership-step".into(),
+            call_id: "ownership-call".into(),
+            message: "one controlled effect".into(),
+        };
+        assert!(
+            matches!(call(&runtime, action).await, Response::Dispatch { intent, .. } if intent.status == DispatchStatus::Completed)
+        );
+
+        let database = data_dir.join("state.sqlite3");
+        let snapshot = durable_snapshot(&database);
+        let competing_paths = RuntimePaths::resolve(
+            Some(data_dir.clone()),
+            Some(directory.path().join("competitor/runtime.sock")),
+        )
+        .unwrap();
+        assert!(matches!(
+            Runtime::open(competing_paths),
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert_eq!(durable_snapshot(&database), snapshot);
+        assert_eq!(
+            runtime
+                .store
+                .get_objective(&objective.id)
+                .unwrap()
+                .unwrap()
+                .request,
+            "Protect the active runtime state"
+        );
+    }
+
+    fn durable_snapshot(database: &std::path::Path) -> Vec<String> {
+        let connection = rusqlite::Connection::open_with_flags(
+            database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut snapshot = Vec::new();
+        for query in [
+            "SELECT id || ':' || status FROM objectives ORDER BY id",
+            "SELECT id || ':' || status || ':' || COALESCE(worker_id,'') || ':' || fencing_token FROM runs ORDER BY id",
+            "SELECT run_id || ':' || owner_id || ':' || fencing_token FROM worker_leases ORDER BY run_id",
+            "SELECT dispatch_id || ':' || status || ':' || COALESCE(permit_consumed_at,'') FROM dispatch_intents ORDER BY dispatch_id",
+            "SELECT dispatch_id || ':' || outcome || ':' || effect_state || ':' || output_json FROM dispatch_results ORDER BY dispatch_id",
+        ] {
+            let mut statement = connection.prepare(query).unwrap();
+            snapshot.extend(
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap(),
+            );
+        }
+        snapshot
+    }
+
+    struct InterruptibleProvider {
+        started: Arc<Notify>,
+        released: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+
+    impl ExecutionProvider for InterruptibleProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                protocol_version: 1,
+                provider_id: "test.interruptible".into(),
+                persistent: false,
+                host_mount_access: false,
+                network_access: false,
+                user_visible: true,
+                isolation_facts: vec!["deterministic unit-test adapter".into()],
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            request: AuthorizedExecution,
+        ) -> ProviderFuture<'a, Result<ProviderResult>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    request.permit.claims.dispatch_id,
+                    request.intent.dispatch_id
+                );
+                assert_eq!(
+                    request.permit.claims.args_digest,
+                    request.intent.args_digest
+                );
+                self.started.notify_one();
+                self.released.notified().await;
+                Ok(ProviderResult {
+                    outcome: DispatchStatus::NotStarted,
+                    effect_state: "not_started".into(),
+                    output: json!({"interrupted": true}),
+                })
+            })
+        }
+
+        fn interrupt<'a>(&'a self, _dispatch_id: &'a str) -> ProviderFuture<'a, InterruptResult> {
+            Box::pin(async move {
+                self.released.notify_one();
+                InterruptResult::Quiescent
+            })
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _intent: &'a DispatchIntentRecord,
+        ) -> ProviderFuture<'a, Reconciliation> {
+            Box::pin(async {
+                Reconciliation::Unknown(json!({"reason": "test outcome unavailable"}))
+            })
+        }
+    }
+
+    async fn setup_interruptible_run(
+        directory: &tempfile::TempDir,
+        runtime: &Runtime,
+        background_authorized: bool,
+    ) -> String {
+        runtime.activate().await.unwrap();
+        let run_id = match call(
+            runtime,
+            Request::CreateObjective {
+                agent_id: "agent-default".into(),
+                request: "Interrupt a controlled test action".into(),
+                success_conditions: vec!["Interruption is persisted".into()],
+                background_authorized,
+            },
+        )
+        .await
+        {
+            Response::ObjectiveCreated { run, .. } => run.id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        if background_authorized {
+            call(runtime, Request::SetBackgroundExecution { enabled: true }).await;
+        }
+        call(
+            runtime,
+            Request::StartRun {
+                run_id: run_id.clone(),
+            },
+        )
+        .await;
+        call(
+            runtime,
+            Request::GrantCapability {
+                run_id: run_id.clone(),
+                capability: DEMO_CAPABILITY.into(),
+                resource_scope: demo_target(&run_id),
+                ttl_seconds: 600,
+            },
+        )
+        .await;
+        let _ = directory;
+        run_id
+    }
+
+    #[tokio::test]
+    async fn pause_and_cancel_interrupt_in_flight_async_provider_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(
+            Some(directory.path().join("data")),
+            Some(directory.path().join("run/runtime.sock")),
+        )
+        .unwrap();
+        let started = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let mut runtime = Runtime::open(paths).unwrap();
+        runtime.provider = Arc::new(InterruptibleProvider {
+            started: started.clone(),
+            released,
+            calls: AtomicUsize::new(0),
+        });
+        let run_id = setup_interruptible_run(&directory, &runtime, false).await;
+        let action = Request::ExecuteDemoAction {
+            run_id: run_id.clone(),
+            step_id: "interrupt-step".into(),
+            call_id: "interrupt-pause".into(),
+            message: "interruptible marker".into(),
+        };
+        let action_runtime = Arc::new(runtime);
+        let action_runtime_for_task = action_runtime.clone();
+        let task = tokio::spawn(async move { call(&action_runtime_for_task, action).await });
+        started.notified().await;
+        let pause = tokio::time::timeout(
+            Duration::from_secs(1),
+            call(
+                &action_runtime,
+                Request::PauseRun {
+                    run_id: run_id.clone(),
+                },
+            ),
+        )
+        .await
+        .expect("pause must not wait behind provider execution");
+        assert!(
+            matches!(pause, Response::CommandAccepted { run } if run.status == RunStatus::Paused)
+        );
+        let _ = task.await.unwrap();
+        let stored = action_runtime
+            .store
+            .get_dispatch_by_key(&run_id, "interrupt-step", "interrupt-pause")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.record.status, DispatchStatus::NotStarted);
+
+        let background_run = setup_interruptible_run(&directory, &action_runtime, true).await;
+        let action_runtime_for_task = action_runtime.clone();
+        let background_for_task = background_run.clone();
+        let task = tokio::spawn(async move {
+            call(
+                &action_runtime_for_task,
+                Request::ExecuteDemoAction {
+                    run_id: background_for_task,
+                    step_id: "interrupt-step".into(),
+                    call_id: "interrupt-background".into(),
+                    message: "interruptible background marker".into(),
+                },
+            )
+            .await
+        });
+        started.notified().await;
+        assert!(matches!(
+            call(
+                &action_runtime,
+                Request::SetBackgroundExecution { enabled: false }
+            )
+            .await,
+            Response::BackgroundExecution { enabled: false }
+        ));
+        let _ = task.await.unwrap();
+        let background_state = action_runtime
+            .store
+            .get_run(&background_run)
+            .unwrap()
+            .unwrap();
+        assert_eq!(background_state.status, RunStatus::Paused);
+        let background_dispatch = action_runtime
+            .store
+            .get_dispatch_by_key(&background_run, "interrupt-step", "interrupt-background")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            background_dispatch.record.status,
+            DispatchStatus::NotStarted
+        );
+
+        let second_run = match call(
+            &action_runtime,
+            Request::CreateObjective {
+                agent_id: "agent-default".into(),
+                request: "Cancel a controlled test action".into(),
+                success_conditions: vec!["Cancellation is persisted".into()],
+                background_authorized: false,
+            },
+        )
+        .await
+        {
+            Response::ObjectiveCreated { run, .. } => run.id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        call(
+            &action_runtime,
+            Request::StartRun {
+                run_id: second_run.clone(),
+            },
+        )
+        .await;
+        call(
+            &action_runtime,
+            Request::GrantCapability {
+                run_id: second_run.clone(),
+                capability: DEMO_CAPABILITY.into(),
+                resource_scope: demo_target(&second_run),
+                ttl_seconds: 600,
+            },
+        )
+        .await;
+        let action = Request::ExecuteDemoAction {
+            run_id: second_run.clone(),
+            step_id: "interrupt-step".into(),
+            call_id: "interrupt-cancel".into(),
+            message: "interruptible marker two".into(),
+        };
+        let action_runtime_for_task = action_runtime.clone();
+        let task = tokio::spawn(async move { call(&action_runtime_for_task, action).await });
+        started.notified().await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(1),
+            call(
+                &action_runtime,
+                Request::CancelRun {
+                    run_id: second_run.clone(),
+                },
+            ),
+        )
+        .await
+        .expect("cancel must not wait behind provider execution");
+        assert!(
+            matches!(cancelled, Response::CommandAccepted { run } if run.status == RunStatus::Cancelled)
+        );
+        let _ = task.await.unwrap();
+        let stored = action_runtime
+            .store
+            .get_dispatch_by_key(&second_run, "interrupt-step", "interrupt-cancel")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.record.status, DispatchStatus::NotStarted);
     }
 }

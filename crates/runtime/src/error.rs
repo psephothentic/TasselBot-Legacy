@@ -23,6 +23,8 @@ pub enum RuntimeError {
     UnknownEffect,
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("runtime request deadline elapsed; a dispatched effect may require reconciliation")]
+    Timeout,
     #[error("storage error: {0}")]
     Storage(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
@@ -45,6 +47,7 @@ impl RuntimeError {
             Self::BudgetExhausted => (ErrorCode::BudgetExhausted, false),
             Self::UnknownEffect => (ErrorCode::UnknownEffect, false),
             Self::Protocol(_) => (ErrorCode::InvalidRequest, false),
+            Self::Timeout => (ErrorCode::RuntimeUnavailable, true),
             Self::Storage(_) => (ErrorCode::StorageFailure, true),
             Self::Io(_) => (ErrorCode::RuntimeUnavailable, true),
             Self::Json(_) | Self::Internal(_) => (ErrorCode::Internal, false),

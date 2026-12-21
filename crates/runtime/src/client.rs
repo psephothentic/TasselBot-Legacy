@@ -2,6 +2,7 @@ use crate::error::{Result, RuntimeError};
 use crate::paths::RuntimePaths;
 use serde_json::from_slice;
 use std::path::PathBuf;
+use std::time::Duration;
 use tasselbot_protocol::{
     MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
 };
@@ -9,10 +10,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
+const CLIENT_REQUEST_DEADLINE: Duration = Duration::from_secs(35);
+
 #[derive(Clone, Debug)]
 pub struct IpcClient {
     socket_path: PathBuf,
     token_path: PathBuf,
+    request_deadline: Duration,
 }
 
 impl IpcClient {
@@ -20,6 +24,7 @@ impl IpcClient {
         Self {
             socket_path: paths.socket_path.clone(),
             token_path: paths.auth_token_path.clone(),
+            request_deadline: CLIENT_REQUEST_DEADLINE,
         }
     }
 
@@ -27,7 +32,13 @@ impl IpcClient {
         Self {
             socket_path,
             token_path,
+            request_deadline: CLIENT_REQUEST_DEADLINE,
         }
+    }
+
+    pub fn with_request_deadline(mut self, deadline: Duration) -> Self {
+        self.request_deadline = deadline;
+        self
     }
 
     pub async fn request(&self, request: Request) -> Result<Response> {
@@ -36,6 +47,20 @@ impl IpcClient {
     }
 
     pub async fn request_with_version(
+        &self,
+        request: Request,
+        protocol_version: u16,
+        request_id: String,
+    ) -> Result<Response> {
+        tokio::time::timeout(
+            self.request_deadline,
+            self.request_inner(request, protocol_version, request_id),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout)?
+    }
+
+    async fn request_inner(
         &self,
         request: Request,
         protocol_version: u16,
@@ -70,7 +95,10 @@ impl IpcClient {
             .take((MAX_FRAME_BYTES + 1) as u64)
             .read_until(b'\n', &mut response_frame)
             .await?;
-        if read == 0 || response_frame.len() > MAX_FRAME_BYTES {
+        if read == 0
+            || response_frame.len() > MAX_FRAME_BYTES
+            || response_frame.last() != Some(&b'\n')
+        {
             return Err(RuntimeError::Protocol(
                 "runtime returned an empty or oversized response".into(),
             ));

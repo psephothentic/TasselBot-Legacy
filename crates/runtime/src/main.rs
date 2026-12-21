@@ -5,17 +5,24 @@ use tasselbot_runtime::{Runtime, RuntimePaths, ipc};
 #[derive(Debug)]
 struct Args {
     data_dir: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
     socket_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut data_dir = None;
+    let mut runtime_dir = None;
     let mut socket_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?));
+            }
+            "--runtime-dir" => {
+                runtime_dir = Some(PathBuf::from(
+                    args.next().ok_or("--runtime-dir needs a path")?,
+                ));
             }
             "--socket-path" => {
                 socket_path = Some(PathBuf::from(
@@ -24,7 +31,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "tasselbot-runtime [--data-dir PATH] [--socket-path PATH]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
+                    "tasselbot-runtime [--data-dir PATH] [--runtime-dir PATH] [--socket-path PATH]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
                 );
                 std::process::exit(0);
             }
@@ -33,6 +40,7 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         data_dir,
+        runtime_dir,
         socket_path,
     })
 }
@@ -48,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = parse_args().map_err(std::io::Error::other)?;
-    let paths = RuntimePaths::resolve(args.data_dir, args.socket_path)?;
+    let paths =
+        RuntimePaths::resolve_with_runtime_dir(args.data_dir, args.runtime_dir, args.socket_path)?;
     let runtime = Arc::new(Runtime::open(paths)?);
     ipc::serve(runtime).await?;
     Ok(())

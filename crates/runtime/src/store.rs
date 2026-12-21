@@ -1,6 +1,6 @@
 use crate::error::{Result, RuntimeError};
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -146,9 +146,9 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let database_path = path.as_ref().to_path_buf();
         if let Some(parent) = database_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::ensure_private_dir(parent)?;
         }
-        let connection = Connection::open(&database_path)?;
+        let connection = open_database_connection(&database_path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -393,9 +393,14 @@ impl Store {
         Ok(value.as_deref() == Some("true"))
     }
 
-    pub fn set_background_execution(&self, enabled: bool) -> Result<()> {
+    pub fn set_background_execution(&self, enabled: bool) -> Result<Vec<String>> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        let dispatches = if enabled {
+            Vec::new()
+        } else {
+            active_background_dispatch_ids(&transaction)?
+        };
         let now = now_string();
         transaction.execute(
             "INSERT INTO runtime_settings(key, value, updated_at) VALUES ('background_execution_enabled', ?1, ?2)
@@ -414,7 +419,7 @@ impl Store {
             }
         }
         transaction.commit()?;
-        Ok(())
+        Ok(dispatches)
     }
 
     pub fn count_active_runs(&self) -> Result<u32> {
@@ -477,10 +482,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn shutdown(&self) -> Result<()> {
+    pub fn shutdown(&self) -> Result<Vec<String>> {
         let background_enabled = self.background_execution_enabled()?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        let dispatches = dispatching_ids(&transaction, None)?;
         let ids = active_run_ids(&transaction)?;
         for run_id in ids {
             let run = fetch_run(&transaction, &run_id)?
@@ -495,7 +501,7 @@ impl Store {
             }
         }
         transaction.commit()?;
-        Ok(())
+        Ok(dispatches)
     }
 
     pub fn start_run(&self, run_id: &str, runtime_instance_id: &str) -> Result<RunRecord> {
@@ -560,8 +566,16 @@ impl Store {
     }
 
     pub fn pause_run(&self, run_id: &str) -> Result<RunRecord> {
+        self.pause_run_with_interrupts(run_id).map(|(run, _)| run)
+    }
+
+    pub(crate) fn pause_run_with_interrupts(
+        &self,
+        run_id: &str,
+    ) -> Result<(RunRecord, Vec<String>)> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        let dispatches = dispatching_ids(&transaction, Some(run_id))?;
         pause_run_transaction(
             &transaction,
             run_id,
@@ -571,17 +585,25 @@ impl Store {
         let result = fetch_run(&transaction, run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {run_id}")))?;
         transaction.commit()?;
-        Ok(result)
+        Ok((result, dispatches))
     }
 
     pub fn cancel_run(&self, run_id: &str) -> Result<RunRecord> {
+        self.cancel_run_with_interrupts(run_id).map(|(run, _)| run)
+    }
+
+    pub(crate) fn cancel_run_with_interrupts(
+        &self,
+        run_id: &str,
+    ) -> Result<(RunRecord, Vec<String>)> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        let dispatches = dispatching_ids(&transaction, Some(run_id))?;
         let run = fetch_run(&transaction, run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {run_id}")))?;
         if run.status == RunStatus::Cancelled {
             transaction.commit()?;
-            return Ok(run);
+            return Ok((run, dispatches));
         }
         if run.status.is_terminal() {
             return Err(RuntimeError::InvalidTransition(format!(
@@ -633,7 +655,7 @@ impl Store {
         let result = fetch_run(&transaction, run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {run_id}")))?;
         transaction.commit()?;
-        Ok(result)
+        Ok((result, dispatches))
     }
 
     pub fn complete_run(&self, run_id: &str) -> Result<RunRecord> {
@@ -1347,15 +1369,6 @@ impl Store {
         let transaction = connection.transaction()?;
         let intent = fetch_dispatch(&transaction, dispatch_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("dispatch {dispatch_id}")))?;
-        if intent.record.status != DispatchStatus::Dispatching {
-            if let Some(existing) = fetch_dispatch_result(&transaction, dispatch_id)? {
-                transaction.commit()?;
-                return Ok(existing);
-            }
-            return Err(RuntimeError::Conflict(
-                "dispatch result arrived for an intent that is not dispatching".into(),
-            ));
-        }
         if !matches!(
             outcome,
             DispatchStatus::Completed
@@ -1365,6 +1378,48 @@ impl Store {
         ) {
             return Err(RuntimeError::InvalidRequest(
                 "invalid terminal dispatch outcome".into(),
+            ));
+        }
+        if intent.record.status == DispatchStatus::Unknown {
+            let existing = fetch_dispatch_result(&transaction, dispatch_id)?.ok_or_else(|| {
+                RuntimeError::Internal("unknown dispatch is missing its result record".into())
+            })?;
+            if outcome == DispatchStatus::Unknown {
+                transaction.commit()?;
+                return Ok(existing);
+            }
+            let now = now_string();
+            transaction.execute(
+                "UPDATE dispatch_intents SET status = ?2, updated_at = ?3 WHERE dispatch_id = ?1 AND status = 'unknown'",
+                params![dispatch_id, outcome.as_str(), now],
+            )?;
+            transaction.execute(
+                "UPDATE dispatch_results SET outcome = ?2, effect_state = ?3, output_json = ?4, created_at = ?5 WHERE dispatch_id = ?1 AND outcome = 'unknown'",
+                params![dispatch_id, outcome.as_str(), effect_state, serde_json::to_string(&output)?, now],
+            )?;
+            append_event(
+                &transaction,
+                &intent.record.run_id,
+                "dispatch.unknown_reconciled",
+                json!({"dispatch_id": dispatch_id, "outcome": outcome.as_str(), "effect_state": effect_state}),
+                None,
+                Some(intent.record.fencing_token),
+            )?;
+            checkpoint_current(&transaction, &intent.record.run_id)?;
+            let result = fetch_dispatch_result(&transaction, dispatch_id)?
+                .ok_or_else(|| RuntimeError::Internal("reconciled result disappeared".into()))?;
+            transaction.commit()?;
+            return Ok(result);
+        }
+        if intent.record.status != DispatchStatus::Dispatching {
+            if let Some(existing) = fetch_dispatch_result(&transaction, dispatch_id)?
+                && existing.outcome == outcome
+            {
+                transaction.commit()?;
+                return Ok(existing);
+            }
+            return Err(RuntimeError::Conflict(
+                "dispatch result arrived for an intent that is not dispatching".into(),
             ));
         }
         let now = now_string();
@@ -1392,18 +1447,19 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn list_dispatching(&self) -> Result<Vec<StoredDispatch>> {
+    pub(crate) fn list_reconcilable(&self) -> Result<Vec<StoredDispatch>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT dispatch_id FROM dispatch_intents WHERE status = 'dispatching' ORDER BY created_at",
+            "SELECT dispatch_id FROM dispatch_intents WHERE status IN ('dispatching','unknown') ORDER BY created_at",
         )?;
         let ids = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         ids.iter()
             .map(|id| {
-                fetch_dispatch(&connection, id)?
-                    .ok_or_else(|| RuntimeError::Internal("dispatch disappeared".into()))
+                fetch_dispatch(&connection, id)?.ok_or_else(|| {
+                    RuntimeError::Internal("reconcilable dispatch disappeared".into())
+                })
             })
             .collect()
     }
@@ -1412,6 +1468,46 @@ impl Store {
         let connection = self.lock()?;
         fetch_dispatch_result(&connection, dispatch_id)
     }
+}
+
+#[cfg(unix)]
+fn open_database_connection(path: &Path) -> Result<Connection> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Reserve new databases without following a path component. SQLite then
+    // opens the same path with SQLITE_OPEN_NOFOLLOW as a second line of defense.
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    match options.open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no preconditions and returns the current process UID.
+    let current_uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != current_uid {
+        return Err(RuntimeError::PermissionRequired(format!(
+            "database {} has an unsafe owner or type",
+            path.display()
+        )));
+    }
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
+#[cfg(not(unix))]
+fn open_database_connection(path: &Path) -> Result<Connection> {
+    Ok(Connection::open(path)?)
 }
 
 fn now_string() -> String {
@@ -1663,6 +1759,29 @@ fn active_background_run_ids(connection: &Connection) -> Result<Vec<String>> {
     )?;
     Ok(statement
         .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn active_background_dispatch_ids(connection: &Connection) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT d.dispatch_id FROM dispatch_intents d JOIN runs r ON r.id = d.run_id
+         WHERE r.background_authorized = 1 AND d.status = 'dispatching'
+           AND r.status IN ('queued','planning','ready','running','retry_wait','verifying','needs_review','blocked')
+         ORDER BY d.created_at",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn dispatching_ids(connection: &Connection, run_id: Option<&str>) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT dispatch_id FROM dispatch_intents
+         WHERE status = 'dispatching' AND (?1 IS NULL OR run_id = ?1)
+         ORDER BY created_at",
+    )?;
+    Ok(statement
+        .query_map([run_id], |row| row.get(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
@@ -2050,6 +2169,25 @@ mod tests {
     use super::*;
     use crate::policy::{PermitClaims, PermitSigner};
 
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_database_symlink_is_rejected_without_modifying_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("actual.sqlite3");
+        drop(Store::open(&target).unwrap());
+        let before = std::fs::read(&target).unwrap();
+        let link = directory.path().join("state.sqlite3");
+        symlink(&target, &link).unwrap();
+
+        assert!(matches!(
+            Store::open(&link),
+            Err(RuntimeError::PermissionRequired(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+    }
+
     struct StartedRun {
         _directory: tempfile::TempDir,
         store: Store,
@@ -2244,6 +2382,65 @@ mod tests {
                 .unwrap()
                 .effect_state,
             "unknown"
+        );
+    }
+
+    #[test]
+    fn definitive_reconciliation_can_resolve_unknown_without_reissuing_permit() {
+        let setup = started_run();
+        let signer = PermitSigner::new(vec![53; 32]).unwrap();
+        let input = intent(&setup.run_id, setup.fencing_token, &setup.grant_id, &signer);
+        let dispatch_id = input.dispatch_id.clone();
+        setup
+            .store
+            .create_dispatch_intent(input, &setup.owner)
+            .unwrap();
+        setup
+            .store
+            .claim_dispatch(&dispatch_id, &setup.owner, setup.fencing_token)
+            .unwrap();
+        setup
+            .store
+            .persist_dispatch_result(
+                &dispatch_id,
+                DispatchStatus::Unknown,
+                "unknown",
+                json!({"reason": "interrupt raced with result persistence"}),
+            )
+            .unwrap();
+        assert!(
+            setup
+                .store
+                .list_reconcilable()
+                .unwrap()
+                .iter()
+                .any(|intent| intent.record.dispatch_id == dispatch_id)
+        );
+
+        let reconciled = setup
+            .store
+            .persist_dispatch_result(
+                &dispatch_id,
+                DispatchStatus::Completed,
+                "confirmed",
+                json!({"test_artifact": "persisted"}),
+            )
+            .unwrap();
+        assert_eq!(reconciled.outcome, DispatchStatus::Completed);
+        let stored = setup
+            .store
+            .get_dispatch_by_key(&setup.run_id, "step-1", "call-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.record.status, DispatchStatus::Completed);
+        assert_eq!(
+            setup
+                .store
+                .get_dispatch_result(&dispatch_id)
+                .unwrap()
+                .unwrap()
+                .output["test_artifact"],
+            "persisted"
         );
     }
 

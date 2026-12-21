@@ -134,6 +134,8 @@ pub enum ModelProviderError {
 }
 
 /// Implementations own provider transport and must not expose credential material in errors.
+/// Model providers receive only model request data. They do not receive a runtime
+/// client, local IPC token, Store, policy broker, or approval operation.
 pub trait ModelProvider: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities;
     fn complete(&self, request: ModelRequest) -> ModelFuture<'_>;

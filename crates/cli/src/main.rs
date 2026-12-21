@@ -12,6 +12,8 @@ struct Args {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     #[arg(long, global = true)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
     socket_path: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -103,7 +105,8 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let paths = RuntimePaths::resolve(args.data_dir, args.socket_path)?;
+    let paths =
+        RuntimePaths::resolve_with_runtime_dir(args.data_dir, args.runtime_dir, args.socket_path)?;
     let client = IpcClient::new(&paths);
     let request = match args.command {
         Command::Health => Request::Health,
