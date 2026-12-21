@@ -159,7 +159,6 @@ struct ContentView: View {
         Button {
             perform(["type": command, "data": ["run_id": runID]]) { _ in
                 refresh()
-                loadEvents(runID)
             }
         } label: { Label(title, systemImage: icon) }
             .disabled(isWorking || !isConnected)
@@ -190,10 +189,11 @@ struct ContentView: View {
                     return ObjectiveItem(id: id, request: request, runID: runID, status: record["status"] as? String ?? "active")
                 }
                 objectives = items
-                if let currentID = selectedObjective?.id {
-                    selectedObjective = items.first(where: { $0.id == currentID })
+                let currentID = selectedObjective?.id
+                selectedObjective = items.first(where: { $0.id == currentID }) ?? items.first
+                if let selectedObjective, selectedObjective.id == currentID {
+                    loadEvents(selectedObjective.runID)
                 }
-                if selectedObjective == nil { selectedObjective = items.first }
             }
         }
     }

@@ -36,6 +36,13 @@ struct RuntimeClient {
         let environment = ProcessInfo.processInfo.environment
         if let path = environment["TASSELBOT_SOCKET_PATH"] { return normalizedPath(path) }
         if let legacyPath = environment["TASSELBOT_RUNTIME_SOCKET"] { return normalizedPath(legacyPath) }
+        // A fresh Dock launch uses the packaged endpoint when there is no launch override.
+        if environment["TASSELBOT_RUNTIME_DIR"] == nil,
+           environment["TASSELBOT_DATA_DIR"] == nil,
+           let packagedPath = Bundle.main.object(forInfoDictionaryKey: "TasselBotRuntimeSocketPath") as? String,
+           packagedPath.hasPrefix("/") {
+            return normalizedPath(packagedPath)
+        }
         let runtimeDirectory = environment["TASSELBOT_RUNTIME_DIR"]
             .map { URL(fileURLWithPath: normalizedPath($0), isDirectory: true) }
             ?? dataDirectory.appending(path: "run", directoryHint: .isDirectory)

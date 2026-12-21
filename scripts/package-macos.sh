@@ -46,6 +46,11 @@ cat > "$staged_bundle/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+# Store the endpoint only. RuntimeClient reads the private token beside the socket.
+if [[ "${TASSELBOT_SOCKET_PATH:-}" == /* ]]; then
+  plutil -insert TasselBotRuntimeSocketPath -string "$TASSELBOT_SOCKET_PATH" "$staged_bundle/Contents/Info.plist"
+fi
+
 plutil -lint "$staged_bundle/Contents/Info.plist"
 if [[ -L "$app_bundle" ]] || { [[ -e "$app_bundle" ]] &&
   [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app_bundle/Contents/Info.plist" 2>/dev/null)" != "com.tasselbot.desktop" ]]; }; then
