@@ -22,7 +22,10 @@ use tasselbot_protocol::{
 };
 use uuid::Uuid;
 
+pub(crate) mod agent;
+
 pub struct Runtime {
+    model: Arc<dyn crate::model_provider::ModelProvider>,
     store: Arc<Store>,
     paths: RuntimePaths,
     _ownership: RuntimeOwnership,
@@ -48,6 +51,7 @@ impl Runtime {
             signer.clone(),
         ));
         Ok(Self {
+            model: Arc::new(agent::ScriptedModel),
             store: store.clone(),
             paths,
             _ownership: ownership,
@@ -76,6 +80,11 @@ impl Runtime {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub fn with_model(mut self, model: Arc<dyn crate::model_provider::ModelProvider>) -> Self {
+        self.model = model;
+        self
     }
 
     pub fn instance_id(&self) -> &str {
@@ -160,6 +169,7 @@ impl Runtime {
 
     async fn dispatch_request(&self, request: &Request, request_id: &str) -> Result<Response> {
         match request {
+            Request::EnableAgent { run_id, limits } => self.enable_agent(run_id, limits),
             Request::Health => Ok(Response::Health {
                 runtime_version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
@@ -290,7 +300,10 @@ impl Runtime {
                 call_id,
                 message,
             } => {
-                self.execute_demo_action(run_id, step_id, call_id, message)
+                if self.store.agent_managed(run_id)? {
+                    return Err(RuntimeError::Conflict("agent owns tool selection".into()));
+                }
+                self.execute_demo_action(run_id, step_id, call_id, message, None)
                     .await
             }
             Request::CompleteRun { run_id } => Ok(Response::CommandAccepted {
@@ -314,6 +327,7 @@ impl Runtime {
         step_id: &str,
         call_id: &str,
         message: &str,
+        expected_fence: Option<u64>,
     ) -> Result<Response> {
         if step_id.trim().is_empty()
             || step_id.len() > 128
@@ -368,6 +382,11 @@ impl Runtime {
             .store
             .get_run(run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {run_id}")))?;
+        if expected_fence
+            .is_some_and(|fence| fence != run.fencing_token || run.status != RunStatus::Running)
+        {
+            return Err(RuntimeError::Conflict("stale agent worker".into()));
+        }
         let preview = demo_preview(message);
         let decision = self
             .policy
@@ -814,6 +833,82 @@ mod tests {
             );
         }
         snapshot
+    }
+
+    #[tokio::test]
+    async fn agent_interrupts_pending_permitted_tool_on_pause_and_cancel() {
+        for cancel in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let paths = RuntimePaths::resolve(
+                Some(directory.path().join("data")),
+                Some(directory.path().join("run/s")),
+            )
+            .unwrap();
+            let mut runtime = Runtime::open(paths).unwrap();
+            let started = Arc::new(Notify::new());
+            let provider = Arc::new(InterruptibleProvider {
+                started: started.clone(),
+                released: Arc::new(Notify::new()),
+                calls: AtomicUsize::new(0),
+            });
+            runtime.provider = provider.clone();
+            runtime.activate().await.unwrap();
+            let Response::ObjectiveCreated { run, .. } = call(
+                &runtime,
+                Request::CreateObjective {
+                    agent_id: "fixture".into(),
+                    request: "Write a marker".into(),
+                    success_conditions: vec!["marker:one".into()],
+                    background_authorized: false,
+                },
+            )
+            .await
+            else {
+                panic!("objective missing")
+            };
+            let id = run.id;
+            runtime.store.start_run(&id, runtime.instance_id()).unwrap();
+            runtime
+                .store
+                .grant_capability(&id, DEMO_CAPABILITY, &demo_target(&id), 300)
+                .unwrap();
+            call(
+                &runtime,
+                Request::EnableAgent {
+                    run_id: id.clone(),
+                    limits: Default::default(),
+                },
+            )
+            .await;
+            let runtime = Arc::new(runtime);
+            let worker = runtime.clone();
+            let key = id.clone();
+            let task = tokio::spawn(async move { worker.drive_agent(&key).await });
+            tokio::time::timeout(Duration::from_secs(2), started.notified())
+                .await
+                .unwrap();
+            let action = if cancel {
+                Request::CancelRun { run_id: id.clone() }
+            } else {
+                Request::PauseRun { run_id: id.clone() }
+            };
+            call(&runtime, action).await;
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert!(runtime.ready_agents().unwrap().is_empty());
+            assert_eq!(
+                runtime.store.get_run(&id).unwrap().unwrap().status,
+                if cancel {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Paused
+                }
+            );
+        }
     }
 
     struct InterruptibleProvider {
