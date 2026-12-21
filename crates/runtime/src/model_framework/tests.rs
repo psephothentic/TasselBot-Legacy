@@ -638,3 +638,193 @@ async fn rejected_structured_response_preserves_reported_usage() {
     );
     source.await.unwrap();
 }
+
+#[tokio::test]
+async fn openrouter_catalog_parses_metadata_and_verifies_zero_cost_pricing() {
+    let catalog = json!({
+        "data": [
+            {
+                "id": "vendor/free-model:free",
+                "context_length": 32768,
+                "pricing": {"prompt": "0", "completion": "0.0", "request": "0"},
+                "top_provider": {"max_completion_tokens": 4096},
+                "supported_parameters": ["response_format", "structured_outputs", "tools"]
+            },
+            {
+                "id": "vendor/paid-model",
+                "context_length": 128000,
+                "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                "top_provider": {"max_completion_tokens": 8192},
+                "supported_parameters": ["response_format"]
+            },
+            {
+                "id": "vendor/missing-pricing:free",
+                "context_length": 16384
+            }
+        ]
+    });
+    let (base, source) = server(vec![format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        catalog.to_string().len(),
+        catalog
+    )])
+    .await;
+    let framework = registry(vec![connection("openrouter", "compatible", &base)], 0);
+    let discovered = framework.discover_catalog("openrouter").await.unwrap();
+    assert_eq!(discovered.len(), 3);
+    assert_eq!(
+        discovered[0],
+        DiscoveredModel {
+            id: "vendor/free-model:free".into(),
+            context_tokens: Some(32768),
+            max_output_tokens: Some(4096),
+            free: true,
+            supported_parameters: vec![
+                "response_format".into(),
+                "structured_outputs".into(),
+                "tools".into()
+            ],
+        }
+    );
+    assert!(!discovered[1].free);
+    assert!(!discovered[2].free);
+    assert_eq!(framework.capabilities().model_ids, vec!["wire/model"]);
+    source.await.unwrap();
+}
+
+#[test]
+fn free_only_connection_rejects_paid_or_non_free_suffixed_models() {
+    let non_free_id = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "openrouter",
+            "protocol": "compatible",
+            "loopback": true,
+            "free_only": true,
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": [{"id": "vendor/paid-model", "context_tokens": 8192, "output_tokens": 512}]
+        }],
+        "route": [{"connection": "openrouter", "model": "vendor/paid-model"}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        ModelFramework::from_json(&non_free_id),
+        Err(Error::InvalidRequest(_))
+    ));
+
+    let nonzero_price = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "openrouter",
+            "protocol": "compatible",
+            "loopback": true,
+            "free_only": true,
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": [{
+                "id": "vendor/model:free",
+                "context_tokens": 8192,
+                "output_tokens": 512,
+                "price": {"input_usd_micros_per_million": 1, "output_usd_micros_per_million": 0}
+            }]
+        }],
+        "route": [{"connection": "openrouter", "model": "vendor/model:free"}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        ModelFramework::from_json(&nonzero_price),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn openrouter_structured_outputs_sse_comments_and_usage_only_chunks() {
+    let sse_body = concat!(
+        ": OPENROUTER PROCESSING\n\n",
+        "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"true}\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"gen-1\",\"choices\":null,\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    );
+    let (base, source) = server(vec![reply]).await;
+    let framework = ModelFramework::from_json(
+        &serde_json::to_vec(&json!({
+            "connections": [{
+                "id": "openrouter",
+                "protocol": "compatible",
+                "loopback": true,
+                "free_only": true,
+                "base_url": base,
+                "models": [{
+                    "id": "vendor/model:free",
+                    "context_tokens": 8192,
+                    "output_tokens": 256,
+                    "stream_usage": true,
+                    "structured_outputs": true,
+                    "require_parameters": true
+                }]
+            }],
+            "route": [{"connection": "openrouter", "model": "vendor/model:free"}],
+            "retries_per_target": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut req = request();
+    req.response_schema = Some(json!({
+        "type": "object",
+        "required": ["ok"],
+        "additionalProperties": false,
+        "properties": {"ok": {"type": "boolean"}}
+    }));
+    let response = framework.complete(req).await.unwrap();
+    assert_eq!(response.content, "{\"ok\":true}");
+    assert_eq!(response.usage, wire::counts(Some(12), Some(4)));
+    assert_eq!(response.provider_request_id.as_deref(), Some("gen-1"));
+    let captured = source.await.unwrap();
+    assert_eq!(captured.len(), 1);
+    let sent = &captured[0].1;
+    assert_eq!(sent["response_format"]["type"], "json_schema");
+    assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(sent["provider"]["require_parameters"], true);
+    assert_eq!(sent["provider"]["allow_fallbacks"], false);
+}
+
+#[tokio::test]
+async fn sse_chunk_without_choices_and_without_usage_is_rejected() {
+    let sse_body = concat!("data: {\"id\":\"gen-1\"}\n\n", "data: [DONE]\n\n");
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    );
+    let (base, source) = server(vec![reply]).await;
+    let framework = registry(vec![connection("local", "compatible", &base)], 0);
+    assert!(matches!(
+        framework.complete(request()).await,
+        Err(Error::InvalidResponse(_))
+    ));
+    source.await.unwrap();
+}
+
+#[tokio::test]
+async fn sse_duplicate_terminal_usage_chunk_with_empty_delta_is_accepted() {
+    let sse_body = concat!(
+        "data: {\"id\":\"gen-2\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"gen-2\",\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    );
+    let (base, source) = server(vec![reply]).await;
+    let framework = registry(vec![connection("local", "compatible", &base)], 0);
+    let response = framework.complete(request()).await.unwrap();
+    assert_eq!(response.content, "ok");
+    assert_eq!(response.usage, wire::counts(Some(10), Some(2)));
+    source.await.unwrap();
+}

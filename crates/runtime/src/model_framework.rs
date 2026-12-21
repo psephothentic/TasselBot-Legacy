@@ -25,7 +25,9 @@ mod sse;
 mod wire;
 
 const MAX_CONFIG: u64 = 256 * 1024;
-const MAX_DISCOVERY: usize = 1024 * 1024;
+const MAX_DISCOVERY: usize = 8 * 1024 * 1024;
+const MAX_DISCOVERY_PARSE_IDS: usize = 2048;
+const MAX_DISCOVERY_RESULTS: usize = 512;
 const IDLE: Duration = Duration::from_secs(15);
 const DEFAULT_ENDPOINT_OPENAI: &str = "https://api.openai.com/v1";
 const DEFAULT_ENDPOINT_ANTHROPIC: &str = "https://api.anthropic.com/v1";
@@ -68,6 +70,10 @@ struct ModelCard {
     stream_usage: bool,
     #[serde(default)]
     json_mode: bool,
+    #[serde(default)]
+    structured_outputs: bool,
+    #[serde(default)]
+    require_parameters: bool,
     reasoning_effort: Option<Effort>,
     price: Option<Price>,
 }
@@ -80,8 +86,19 @@ struct ConnectionConfig {
     base_url: Option<String>,
     #[serde(default)]
     loopback: bool,
+    #[serde(default)]
+    free_only: bool,
     credential_env: Option<String>,
     models: Vec<ModelCard>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub context_tokens: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub free: bool,
+    pub supported_parameters: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -224,7 +241,18 @@ impl ModelFramework {
                     || card.output_tokens == 0
                     || card.context_tokens <= card.output_tokens
                     || (config.protocol == Protocol::Anthropic
-                        && matches!(card.reasoning_effort, Some(Effort::Minimal | Effort::Xhigh)))
+                        && (card.structured_outputs
+                            || card.require_parameters
+                            || matches!(
+                                card.reasoning_effort,
+                                Some(Effort::Minimal | Effort::Xhigh)
+                            )))
+                    || (config.free_only
+                        && (!card.id.ends_with(":free")
+                            || card.price.as_ref().is_some_and(|p| {
+                                p.input_usd_micros_per_million > 0
+                                    || p.output_usd_micros_per_million > 0
+                            })))
                 {
                     return Err(invalid("invalid model card or reasoning effort"));
                 }
@@ -275,6 +303,14 @@ impl ModelFramework {
     /// List the first page of IDs. Operators explicitly add limits and select
     /// targets in the local catalog before generation can use discovered models.
     pub async fn discover(&self, connection: &str) -> Result<Vec<String>, Error> {
+        let catalog = self.discover_catalog(connection).await?;
+        Ok(catalog.into_iter().map(|entry| entry.id).collect())
+    }
+
+    /// Bounded catalog discovery that parses provider metadata (context length,
+    /// output ceiling, zero-cost pricing, and supported parameters) without
+    /// expanding configured inference routes.
+    pub async fn discover_catalog(&self, connection: &str) -> Result<Vec<DiscoveredModel>, Error> {
         let connection = self
             .connections
             .get(connection)
@@ -298,20 +334,45 @@ impl ModelFramework {
             let entries = document["data"]
                 .as_array()
                 .ok_or_else(|| bad_response("missing model catalog"))?;
-            let mut ids = HashSet::new();
-            for id in entries
-                .iter()
-                .filter_map(|entry| entry["id"].as_str())
-                .filter(|id| valid_id(id))
-            {
-                ids.insert(id.to_owned());
-                if ids.len() >= 512 {
-                    break;
+            let mut seen = HashSet::new();
+            let mut models = Vec::new();
+            for entry in entries.iter().take(MAX_DISCOVERY_PARSE_IDS) {
+                let Some(id) = entry["id"].as_str().filter(|id| valid_id(id)) else {
+                    continue;
+                };
+                if !seen.insert(id.to_owned()) {
+                    continue;
                 }
+                let context_tokens = entry["context_length"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok());
+                let max_output_tokens = entry["top_provider"]["max_completion_tokens"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok());
+                let free = is_zero_cost_pricing(&entry["pricing"]);
+                let supported_parameters = entry["supported_parameters"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .filter(|item| valid_id(item))
+                            .take(64)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                models.push(DiscoveredModel {
+                    id: id.to_owned(),
+                    context_tokens,
+                    max_output_tokens,
+                    free,
+                    supported_parameters,
+                });
             }
-            let mut ids: Vec<_> = ids.into_iter().collect();
-            ids.sort_unstable();
-            Ok(ids)
+            models.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            models.truncate(MAX_DISCOVERY_RESULTS);
+            Ok(models)
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -401,6 +462,7 @@ impl ModelFramework {
             let payload = wire::payload(
                 protocol,
                 card,
+                connection.config.free_only,
                 &request.messages,
                 output,
                 request.response_schema.as_ref(),
@@ -572,6 +634,30 @@ fn network(error: reqwest::Error) -> Error {
     } else {
         Error::Unavailable("HTTP transport failed".into())
     }
+}
+
+fn is_zero_cost_pricing(pricing: &Value) -> bool {
+    let Some(map) = pricing.as_object() else {
+        return false;
+    };
+    let is_zero = |value: &Value| match value {
+        Value::String(s) => s.trim().parse::<f64>().is_ok_and(|n| n == 0.0),
+        Value::Number(n) => n.as_f64().is_some_and(|v| v == 0.0),
+        _ => false,
+    };
+    let Some(prompt) = map.get("prompt") else {
+        return false;
+    };
+    let Some(completion) = map.get("completion") else {
+        return false;
+    };
+    if !is_zero(prompt) || !is_zero(completion) {
+        return false;
+    }
+    ["request", "image"]
+        .into_iter()
+        .filter_map(|key| map.get(key))
+        .all(is_zero)
 }
 
 fn valid_id(value: &str) -> bool {
