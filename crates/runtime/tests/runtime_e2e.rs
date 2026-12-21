@@ -107,6 +107,15 @@ async fn objective_dispatch_pause_crash_restart_resume_and_complete_over_ipc() {
             assert_eq!(intent.status, DispatchStatus::Completed);
             let result = result.expect("dispatch result persisted");
             assert_eq!(result.outcome, DispatchStatus::Completed);
+            let artifact_path = result.output["artifact_path"]
+                .as_str()
+                .expect("provider returns artifact location");
+            let artifact: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(artifact_path).expect("artifact exists"))
+                    .expect("artifact JSON is valid");
+            assert_eq!(artifact["run_id"], run_id);
+            assert_eq!(artifact["dispatch_id"], intent.dispatch_id);
+            assert_eq!(artifact["message"], "TasselBot foundation evidence");
             intent.dispatch_id
         }
         other => panic!("unexpected dispatch response: {other:?}"),
