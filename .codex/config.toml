@@ -1,0 +1,17 @@
+[mcp_servers.rea]
+command = "/opt/codex/runtimes/codex-primary-runtime/dependencies/node/bin/node"
+args = ["/workspace/.toolchain/rea/node_modules/.bin/rea", "mcp"]
+startup_timeout_sec = 30
+tool_timeout_sec = 450
+enabled_tools = ["open_binary", "binary_session", "close_binary", "binary_overview", "list_procedures", "procedure_pseudo_code", "search_strings"]
+
+[mcp_servers.rea.env]
+GHIDRA_INSTALL_DIR = "/workspace/.toolchain/ghidra/ghidra_12.2_PUBLIC"
+JAVA_HOME = "/workspace/.toolchain/jdk/jdk-25.0.5.1+2"
+REA_ANALYSIS_PROVIDER = "ghidra"
+REA_MCP_TOOL_CATALOG_PROFILE = "full"
+REA_MCP_TOOL_FAMILIES = "direct,enhanced,session"
+HOME = "/workspace/.toolchain/rea-home"
+TMPDIR = "/workspace/.toolchain/projects"
+JAVA_TOOL_OPTIONS = "-Duser.home=/workspace/.toolchain/ghidra-home"
+PATH = "/workspace/.toolchain/jdk/jdk-25.0.5.1+2/bin:/workspace/.toolchain/rea/node_modules/.bin:/opt/codex/runtimes/codex-primary-runtime/dependencies/node/bin:/usr/bin:/bin"
