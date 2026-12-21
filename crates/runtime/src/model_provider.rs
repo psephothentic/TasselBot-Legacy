@@ -102,6 +102,10 @@ pub struct ModelResponse {
     pub model_id: String,
     pub provider_request_id: Option<String>,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ModelToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ModelMetadata>,
     pub finish_reason: ModelFinishReason,
     pub usage: ModelUsage,
 }
@@ -112,6 +116,7 @@ pub enum ModelFinishReason {
     Completed,
     TokenLimit,
     Refused,
+    ToolCalls,
     ProviderStopped,
 }
 
@@ -123,6 +128,8 @@ pub enum ModelProviderError {
     AuthenticationRequired,
     #[error("model provider is temporarily unavailable: {0}")]
     Unavailable(String),
+    #[error("model request cancelled")]
+    Cancelled,
     #[error("model provider request timed out")]
     Timeout,
     #[error("model provider rate limit was reached")]
@@ -131,6 +138,8 @@ pub enum ModelProviderError {
     Rejected(String),
     #[error("model provider returned an invalid response: {0}")]
     InvalidResponse(String),
+    #[error("structured model output failed validation")]
+    InvalidStructuredOutput { usage: ModelUsage },
 }
 
 /// Implementations own provider transport and must not expose credential material in errors.
@@ -178,6 +187,7 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ModelStreamEvent {
     OutputDelta(String),
+    ToolCall(ModelToolCall),
     Usage(ModelUsage),
     Finished(ModelFinishReason),
 }
@@ -201,4 +211,18 @@ pub struct ToolCall {
     pub tool: String,
     pub criterion: usize,
     pub message: String,
+}
+
+/// A provider proposal. Only the runtime interprets proposals or grants authority.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModelToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelMetadata {
+    pub connection_id: String,
+    pub estimated_cost_usd_micros: Option<u64>,
 }

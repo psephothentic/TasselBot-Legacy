@@ -118,14 +118,14 @@ The packaging script creates an unsigned development bundle with the desktop exe
 - Scoped capability grants and approvals, signed single-use dispatch permits, worker fencing, duplicate-call protection and conclusive reconciliation of persisted unknown outcomes.
 - An asynchronous execution-provider contract and a controlled marker-artifact provider that independently verifies artifact content against the committed canonical digest. It uses atomic no-overwrite publication and has no shell, arbitrary host path or network access.
 - A runtime authority boundary: the model-provider contract gets request/response data only; execution adapters get a scoped signed permit only. Neither receives the local IPC token, policy broker or state store.
-- An opt-in [durable agent loop](docs/decisions/0003-agent-intelligence.md) with a deterministic scripted model and real local marker execution.
+- An opt-in [durable agent loop](docs/decisions/0003-agent-intelligence.md) and a [Rust model framework](docs/decisions/0004-rust-model-framework.md) for configured HTTP providers. The runtime defaults to a deterministic scripted model for local verification.
 - A SwiftUI client shell connected to actual runtime state.
 
 ## Known limitations
 
-The scripted model exercises structured decisions for marker objectives. Live inference, general computer use, connectors, MCP, long-term memory, reusable skills, multi-agent collaboration and scheduling are deferred. Event retrieval is request based rather than a streaming subscription. The runtime's global background setting is durable policy state; this foundation does not keep the runtime alive through application quit, computer sleep or shutdown. A future worker must not receive the local IPC token or the user-control client surface; the token remains a local user-control credential.
+The scripted model exercises structured decisions for marker objectives. Configured providers use the same marker workflow. General computer use, connectors, MCP, long-term memory, reusable skills, multi-agent collaboration and scheduling are deferred. Event retrieval is request based rather than a streaming subscription. The runtime's global background setting is durable policy state; this foundation does not keep the runtime alive through application quit, computer sleep or shutdown. A future worker must not receive the local IPC token or the user-control client surface; the token remains a local user-control credential.
 
-Provider/model credentials and Keychain-backed credential management are deferred until a real provider is added. The Rust runtime remains portable at its domain and provider interfaces, but this implementation currently uses Unix-domain sockets and has no Windows transport.
+HTTP model connections support operator-provided environment references for API keys. Keychain and provider OAuth are deferred. The Rust runtime remains portable at its domain and provider interfaces, but this implementation currently uses Unix-domain sockets and has no Windows transport.
 
 ## Research and infrastructure
 

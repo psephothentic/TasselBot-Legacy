@@ -76,6 +76,8 @@ impl ModelProvider for ScriptedModel {
                 model_id: "marker-fixture".into(),
                 provider_request_id: None,
                 content,
+                tool_calls: Vec::new(),
+                metadata: None,
                 finish_reason: ModelFinishReason::Completed,
                 usage: ModelUsage {
                     input_tokens: None,
