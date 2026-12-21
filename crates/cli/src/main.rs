@@ -21,6 +21,9 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    Agent {
+        run_id: String,
+    },
     Health,
     ProtocolVersion,
     Status,
@@ -109,6 +112,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         RuntimePaths::resolve_with_runtime_dir(args.data_dir, args.runtime_dir, args.socket_path)?;
     let client = IpcClient::new(&paths);
     let request = match args.command {
+        Command::Agent { run_id } => Request::EnableAgent {
+            run_id,
+            limits: Default::default(),
+        },
         Command::Health => Request::Health,
         Command::ProtocolVersion => Request::ProtocolVersion,
         Command::Status => Request::RuntimeStatus,

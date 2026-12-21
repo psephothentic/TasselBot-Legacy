@@ -17,6 +17,11 @@ pub struct RequestEnvelope {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Request {
+    EnableAgent {
+        run_id: String,
+        #[serde(default)]
+        limits: AgentLimits,
+    },
     Health,
     ProtocolVersion,
     RuntimeStatus,
@@ -516,5 +521,30 @@ mod tests {
         assert!(!RunStatus::Cancelled.can_transition_to(&RunStatus::Running));
         assert!(RunStatus::Cancelled.is_terminal());
         assert!(!RunStatus::Paused.is_terminal());
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentLimits {
+    pub models: u32,
+    pub tools: u32,
+    pub retries: u32,
+    pub replans: u32,
+    pub duration_ms: u64,
+    pub context_tokens: u32,
+    pub tokens: u64,
+}
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            models: 24,
+            tools: 8,
+            retries: 2,
+            replans: 2,
+            duration_ms: 300_000,
+            context_tokens: 16384,
+            tokens: 128_000,
+        }
     }
 }

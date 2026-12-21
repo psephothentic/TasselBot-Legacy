@@ -113,17 +113,17 @@ The packaging script creates an unsigned development bundle with the desktop exe
 - Exclusive data and runtime directory ownership acquired before database mutation and restart recovery; stale kernel locks clear after process death.
 - SQLite opens the database without following symlinks, and rejects database files owned by another user.
 - Bounded IPC with a 64-connection cap, 5-second frame and write deadlines, a 30-second request deadline, 1 MiB frame limits and a 2-second shutdown drain.
-- SQLite schema version 1 with transactional objective, run, event, checkpoint, lease and dispatch records.
+- SQLite schema version 2 with transactional objective, run, event, checkpoint, lease, dispatch and agent progress records.
 - Objective creation and retrieval, run lifecycle controls, event retrieval, restart recovery and typed errors.
 - Scoped capability grants and approvals, signed single-use dispatch permits, worker fencing, duplicate-call protection and conclusive reconciliation of persisted unknown outcomes.
 - An asynchronous execution-provider contract and a controlled marker-artifact provider that independently verifies artifact content against the committed canonical digest. It uses atomic no-overwrite publication and has no shell, arbitrary host path or network access.
 - A runtime authority boundary: the model-provider contract gets request/response data only; execution adapters get a scoped signed permit only. Neither receives the local IPC token, policy broker or state store.
-- Typed execution-provider and asynchronous model-provider contracts; no model is wired in yet.
+- An opt-in [durable agent loop](docs/decisions/0003-agent-intelligence.md) with a deterministic scripted model and real local marker execution.
 - A SwiftUI client shell connected to actual runtime state.
 
 ## Known limitations
 
-This slice is not yet the full autonomous agent. It does not provide model orchestration, planning, general computer use, connectors, MCP, long-term memory, reusable skills, multi-agent collaboration, recurring schedules or a background task scheduler. The demo provider is intentionally narrow. Event retrieval is request based rather than a streaming subscription. The runtime's global background setting is durable policy state; this foundation does not keep the runtime alive through application quit, computer sleep or shutdown. A future worker must not receive the local IPC token or the user-control client surface; the token remains a local user-control credential.
+The scripted model exercises structured decisions for marker objectives. Live inference, general computer use, connectors, MCP, long-term memory, reusable skills, multi-agent collaboration and scheduling are deferred. Event retrieval is request based rather than a streaming subscription. The runtime's global background setting is durable policy state; this foundation does not keep the runtime alive through application quit, computer sleep or shutdown. A future worker must not receive the local IPC token or the user-control client surface; the token remains a local user-control credential.
 
 Provider/model credentials and Keychain-backed credential management are deferred until a real provider is added. The Rust runtime remains portable at its domain and provider interfaces, but this implementation currently uses Unix-domain sockets and has no Windows transport.
 

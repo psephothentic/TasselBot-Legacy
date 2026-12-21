@@ -139,6 +139,9 @@ pub enum ModelProviderError {
 pub trait ModelProvider: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities;
     fn complete(&self, request: ModelRequest) -> ModelFuture<'_>;
+    fn invoke(&self, request: ModelRequest, _control: ModelControl) -> ModelFuture<'_> {
+        self.complete(request)
+    }
 }
 
 #[cfg(test)]
@@ -168,4 +171,34 @@ mod tests {
             Err(ModelProviderError::InvalidRequest(_))
         ));
     }
+}
+
+/// Only public progress and structured output fragments belong on this channel.
+/// The loop validates the final response, never an individual fragment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ModelStreamEvent {
+    OutputDelta(String),
+    Usage(ModelUsage),
+    Finished(ModelFinishReason),
+}
+
+pub struct ModelControl {
+    pub cancelled: tokio::sync::watch::Receiver<bool>,
+    pub events: tokio::sync::mpsc::Sender<ModelStreamEvent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub capability: String,
+    pub description: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCall {
+    pub tool: String,
+    pub criterion: usize,
+    pub message: String,
 }

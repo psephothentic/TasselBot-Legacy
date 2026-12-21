@@ -1,5 +1,5 @@
 use crate::error::{Result, RuntimeError};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, agent::Supervisor};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -37,6 +37,7 @@ pub async fn serve(runtime: Arc<Runtime>) -> Result<()> {
 
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut handlers = JoinSet::new();
+    let mut agents = Supervisor::default();
     let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -44,6 +45,9 @@ pub async fn serve(runtime: Arc<Runtime>) -> Result<()> {
         tokio::select! {
             _ = stop_poll.tick() => {
                 if runtime.is_stopping() { break; }
+                if let Err(error) = agents.poll(&runtime) {
+                    warn!(%error, "agent supervision interrupted");
+                }
             }
             _ = tokio::signal::ctrl_c() => {
                 info!("shutdown signal received");
@@ -85,6 +89,7 @@ pub async fn serve(runtime: Arc<Runtime>) -> Result<()> {
     }
 
     drop(listener);
+    agents.shutdown().await;
     let drain = async { while handlers.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_DEADLINE, drain)
         .await

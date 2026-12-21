@@ -10,7 +10,8 @@ use tasselbot_protocol::{
 };
 use uuid::Uuid;
 
-pub const DATABASE_SCHEMA_VERSION: u32 = 1;
+mod agent;
+pub const DATABASE_SCHEMA_VERSION: u32 = 2;
 const DEFAULT_TOOL_BUDGET: i64 = 8;
 
 pub struct Store {
@@ -185,9 +186,12 @@ impl Store {
                 "database schema {current} is newer than runtime schema {DATABASE_SCHEMA_VERSION}"
             )));
         }
-        if current == 0 {
+        if current < DATABASE_SCHEMA_VERSION {
             let transaction = connection.transaction()?;
-            transaction.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+            if current == 0 {
+                transaction.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+            }
+            transaction.execute_batch(include_str!("../migrations/0002_agent.sql"))?;
             transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
             transaction.commit()?;
         }
@@ -659,6 +663,14 @@ impl Store {
     }
 
     pub fn complete_run(&self, run_id: &str) -> Result<RunRecord> {
+        self.finish_run(run_id, None)
+    }
+
+    pub(crate) fn finish_run(
+        &self,
+        run_id: &str,
+        verified: Option<(&RunRecord, &crate::runtime::agent::State)>,
+    ) -> Result<RunRecord> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         let run = fetch_run(&transaction, run_id)?
@@ -672,6 +684,18 @@ impl Store {
                 "cannot verify run from {}",
                 run.status.as_str()
             )));
+        }
+        if let Some((worker, state)) = verified {
+            agent::checkpoint(
+                &transaction,
+                worker,
+                state,
+                "agent.completed",
+                json!({"summary":state.summary,"evidence":state.results}),
+                true,
+            )?;
+        } else if agent::managed(&transaction, run_id)? {
+            return Err(RuntimeError::Conflict("agent verification required".into()));
         }
         let counts: (i64, i64) = transaction.query_row(
             "SELECT SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END),
@@ -925,6 +949,7 @@ impl Store {
         let scope = request.scope;
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        agent::validate_call(&transaction, scope.run_id, scope.call_id)?;
         let run = fetch_run(&transaction, scope.run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {}", scope.run_id)))?;
         if run.status != RunStatus::Running && run.status != RunStatus::WaitingForApproval {
@@ -1137,6 +1162,7 @@ impl Store {
     ) -> Result<StoredDispatch> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
+        agent::validate_call(&transaction, &input.run_id, &input.call_id)?;
         let run = fetch_run(&transaction, &input.run_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("run {}", input.run_id)))?;
         if run.status != RunStatus::Running
