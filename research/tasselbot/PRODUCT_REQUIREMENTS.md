@@ -46,17 +46,20 @@ This is a proposed original product model, not a claim that GrokBot uses this ex
 - **PR-AG-01:** User can create an agent by entering a name, role, instruction, preferred model/provider policy and task categories.
 - **PR-AG-02:** User can select capabilities and scopes during creation; the default agent has no access to private filesystem, connectors or external writes until granted.
 - **PR-AG-03:** User can edit a profile. Each objective records the profile revision it started with.
-- **PR-AG-04:** User can pause, resume, duplicate, archive and delete a profile with clear consequences for active work and memory.
+- **PR-AG-04:** User can pause, resume, duplicate, archive and delete a profile with clear consequences for active work and memory. Pausing a profile prevents new runs and routine claims; active runs are paused only through their own run controls or when background execution is disabled.
 - **PR-AG-05:** Agent detail shows enabled tools, memory scope, provider policy, active work and recent history.
 
 ### Conversations and durable objectives
 
 - **PR-WK-01:** Conversation is linked to an agent and can promote a request into a durable objective with success conditions.
-- **PR-WK-02:** Each objective shows queued, planning, running, waiting for approval, blocked, verifying, completed, failed, cancelled or outcome unknown status.
+- **PR-WK-02:** Each objective shows queued, planning, running, waiting for approval, pausing, paused, blocked, verifying, completed, failed, cancelled or outcome unknown status.
 - **PR-WK-03:** A run exposes plan steps, dependencies, current action, event history, evidence and budget.
 - **PR-WK-04:** User can edit a plan before execution, add a constraint, pause, resume, cancel or request a replan.
 - **PR-WK-05:** Deliverables are presented as inspectable files, summaries, links or structured results with source/evidence links.
 - **PR-WK-06:** Completion requires evidence for each declared success condition or a visible user-accepted limitation.
+- **PR-WK-07:** A pause request moves a live run through `pausing` to nonterminal `paused`. It blocks new dispatch, safely interrupts or reconciles in-flight work, and waits only until a configured safe-point deadline bounded by the operation deadline. If the outcome is still uncertain, record `unknown` and fence dependent work without claiming the external action stopped. Persist a checkpoint and preserve unexpired approvals whose request has not changed. Repeated pause requests are idempotent.
+- **PR-WK-08:** Resume revalidates current identity, permissions/grants, target scope, provider policy, approval validity and remaining budgets. A valid standing grant or unexpired matching approval is reused without another prompt. A failed check keeps the run paused or marks it blocked with a reason.
+- **PR-WK-09:** Cancellation is terminal and distinct from pause. It prevents new dispatch, records late or unknown effects and cannot resume; continuation requires a linked new run.
 
 ### Computer workspaces and artifacts
 
@@ -97,6 +100,16 @@ This is a proposed original product model, not a claim that GrokBot uses this ex
 - **PR-TP-03:** User can allow once, allow within a narrow scope, deny or cancel; permission changes are logged.
 - **PR-TP-04:** Denied or declined action is not retried through a different tool or wording to evade the decision.
 - **PR-TP-05:** User can pause all work, cancel a run or take over the computer session.
+- **PR-TP-06:** A pause, worker restart or routine resumption does not create a duplicate approval when an existing grant or pending approval still covers the unchanged action. Revocation, expiry, changed arguments or changed target requires a fresh policy decision.
+
+### Background execution lifecycle
+
+- **PR-BG-01:** Closing a window closes only that window; a run the user already started may continue while the desktop app/runtime remain active. Window close alone does not authorize a worker to continue after app quit.
+- **PR-BG-02:** Quitting the desktop app safely pauses runs unless both background execution is enabled and the specific run/routine is authorized to continue.
+- **PR-BG-03:** The explicit background setting allows only the signed per-user worker to survive app quit and optionally start at login. It does not widen tool permissions or approval scope.
+- **PR-BG-04:** Disabling background execution stops new background claims, pauses active background runs after a safe checkpoint, preserves valid approvals and checkpoints, and then stops the worker.
+- **PR-BG-05:** Sleep suspends local execution; shutdown/checkpoint and startup recovery reconcile dispatch intents before continuing. Interrupted active runs auto-recover only with background-worker and run-level authorization; otherwise they pause. Already-paused runs never auto-resume. Missed routine occurrences follow their configured catch-up policy.
+- **PR-BG-06:** Temporary network loss pauses or retries only network-dependent work under bounded policy; uncertain external effects are reconciled before any retry.
 
 ## Native desktop and platform direction
 
@@ -108,10 +121,10 @@ Native access is opt-in and capability-specific. The app requests system permiss
 
 Use an original “focused workshop” direction: distinct agent color/shape markers, crisp work-state typography, a calm canvas for conversation and task evidence, and restrained motion for active work. Avoid copying competitor layouts, iconography, illustrations, color signatures or exact wording. Validate the visual system with accessibility contrast, reduced motion, keyboard navigation and clear state labels.
 
-## Non-goals for the first release
+## First-release limits
 
 - General web-hosted agent platform or multi-tenant service.
-- Always-on cloud execution while a user’s computer is powered off.
+- Cloud infrastructure and always-on remote execution are not implemented in the first release. The execution-provider contract remains extensible for future persistent remote computers and always-on execution; this limit does not permanently exclude them.
 - Unbounded autonomous permissions or silent external communication.
 - Automatic model training from user transcripts.
 - Broad third-party connector catalog before the policy and revocation model exists.

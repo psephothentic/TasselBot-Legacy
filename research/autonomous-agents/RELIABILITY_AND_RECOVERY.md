@@ -4,15 +4,17 @@
 
 Use a transactional local database for objective state, run state, plan revisions, occurrence records, grants, approvals, checkpoints and artifact metadata. Append a sequence-numbered event for each state change. Materialize current state from events in the same transaction or by a replayable reducer.
 
-Persist a dispatch intent before tool execution and persist the result before model continuation. Use a worker lease with owner ID, heartbeat, lease expiry and fencing token. A stale worker cannot mutate state after a newer worker acquires the run.
+The Rust runtime/state store is the authoritative owner of the durable dispatch-intent transaction. It commits the intent, unique `(run_id, step_id, call_id)` key, argument digest, target, permit/approval reference, fencing token and idempotency key before any adapter call. A compare-and-set claim consumes the single-use permit; stale workers cannot mutate or dispatch after a newer fencing token is issued. Adapters validate the permit and matching committed intent before acting, but do not own or write the authoritative intent. The Rust state store persists the typed result and side-effect outcome transactionally before model continuation.
+
+Use a worker lease with owner ID, heartbeat, lease expiry and fencing token. A duplicate delivery of the same dispatch ID returns stored state/result or is rejected. It cannot create a second intent or permit. A changed payload requires fresh authorization and a new intent.
 
 **[SC]** Hermes separates cron job definitions from an execution audit ledger; **[SC]** the ledger retains an `unknown` terminal state for cases where owner death is proven but an attempt’s outcome is not. TasselBot generalizes this principle to all side effects.
 
 ## Idempotency and exactly-once limits
 
-Use idempotency keys for internally controlled records and safe read operations. For external writes, use the provider’s idempotency key if it offers one and store the request/response identifier. When a process crashes after dispatch but before receipt persistence, reconcile by querying the provider if supported. If no query or idempotency mechanism exists, surface an ambiguous result and ask the user before repeating.
+Use idempotency keys for internally controlled records and safe read operations. For external writes, use the provider’s idempotency key if it offers one and store the request/response identifier. Permit consumption and a unique intent prevent duplicate authorization/claims; they do not prove an external effect happened exactly once. When a process crashes after intent claim or dispatch but before result persistence, reconcile by dispatch ID with the adapter/provider if supported. If no query or idempotency mechanism exists, persist `unknown` and ask the user before repeating.
 
-Do not claim exactly-once execution for actions that cross a network or user interface. The system can provide exactly-once record creation inside one database transaction, at-least-once attempts for safe operations, and explicit `unknown` handling for uncertain external effects.
+Do not claim exactly-once execution for actions that cross a network or user interface. The system can provide one committed dispatch-intent record per call key and at-least-once attempts for operations declared safe. External effects use provider idempotency where available and explicit `unknown` handling otherwise.
 
 ## Retry policy
 
@@ -41,11 +43,13 @@ On startup, the worker scans durable nonterminal runs and leases. For each run:
 
 1. Verify the previous owner’s lease/fencing state.
 2. Load the latest checkpoint and outstanding dispatch intents.
-3. Reconcile each intent with the adapter or external provider when possible.
+3. Reconcile each intent with the adapter or external provider when possible; adapters report evidence but the Rust runtime/state store commits the outcome.
 4. Mark confirmed, not-started or `unknown`; never infer “not happened” solely from a missing response.
-5. Re-evaluate current permission grants and configuration before resuming.
-6. Resume only from a valid checkpoint with remaining budget and a nonexpired objective.
+5. Re-evaluate current permission grants, provider policy and configuration before any new dispatch.
+6. Keep explicitly `paused` runs paused. An interrupted active run may auto-recover only if the background-worker setting and its run-level authorization remain enabled; otherwise transition it to `paused`. Any recovery first uses a valid checkpoint, remaining budget and nonexpired objective, and revalidates current permissions. A due routine may start only under its current background authorization and catch-up policy.
 7. Notify the UI with the recovered state and unresolved effects.
+
+An `authorized` intent whose permit was revoked before claim may be re-permitted under its same unique intent only after its unchanged request, grant/approval, budget, run state and new fencing token are validated. A `dispatching` intent is never reissued without reconciliation.
 
 Schema migrations are versioned and transactional. Corrupt or incompatible state opens in read-only diagnostics mode where possible; do not auto-repair by dropping records.
 
@@ -53,7 +57,7 @@ Schema migrations are versioned and transactional. Corrupt or incompatible state
 
 Maintain a structured event stream with run/step/attempt IDs, timestamps, state transition, provider/model, tool manifest version, environment, policy result, budget delta, duration and redacted result summary. Keep detailed traces separate from user-visible summaries; do not store raw secrets or entire connector payloads by default.
 
-UI must expose: queued, active, waiting for approval, retrying, blocked, verifying, completed, failed, cancelled and outcome unknown. Show last progress event, next step, time and resource use. Notifications should be actionable and link to the exact run or approval.
+UI must expose: queued, active, pausing, paused, waiting for approval, retrying, blocked, verifying, completed, failed, cancelled and outcome unknown. Show whether an authorized background worker is enabled, the last progress event, next step, time and resource use. Notifications should be actionable and link to the exact run or approval.
 
 **[DOC]** OpenAI’s Agents SDK advertises tracing; this supports tracing as a recognized engineering concern, not the exact TasselBot event schema.
 

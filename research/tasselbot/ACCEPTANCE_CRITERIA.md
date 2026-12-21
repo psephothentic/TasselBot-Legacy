@@ -5,7 +5,7 @@ These are future engineering acceptance tests. They are specifications only; no 
 ## AC-01 — Agent and objective lifecycle
 
 1. Create an agent with role, provider policy, scope and capability set; close and reopen the app; all fields and revision ID remain correct.
-2. Create, edit, pause, resume, archive and delete an agent; each operation produces one durable audit event.
+2. Create, edit, pause, resume, archive and delete an agent; each operation produces one durable audit event. Pausing the profile prevents new runs/routine claims but does not silently cancel active runs.
 3. Create an objective with at least two success conditions; the objective and run have stable IDs and correct parent/profile revision links.
 4. Editing a profile after a run starts does not silently change the run’s recorded profile revision.
 
@@ -24,7 +24,7 @@ These are future engineering acceptance tests. They are specifications only; no 
 
 Inject process termination before and after each durable boundary: objective commit, plan commit, dispatch intent, approval response, tool start, tool result, checkpoint and verification record.
 
-**Pass:** after restart, every accepted run is recoverable; no committed event disappears; stale workers cannot write after lease fencing; uncertain external effects become `unknown`; no ambiguous action is silently replayed.
+**Pass:** after restart, every accepted run is recoverable; no committed event disappears; stale workers cannot write after lease fencing; uncertain external effects become `unknown`; no ambiguous action is silently replayed. `paused` runs remain paused after worker restart and resume only after an explicit valid resume request.
 
 ## AC-04 — Planning, verification and uncertainty
 
@@ -41,6 +41,7 @@ Inject process termination before and after each durable boundary: objective com
 2. Expired, revoked, denied or already-consumed approval cannot mint a dispatch permit.
 3. UI preview contains action, target, account, visible content, data egress, risk and duration.
 4. Declined action is not retried through a second tool or paraphrase.
+5. A valid standing grant or unexpired matching approval is reused without a redundant prompt; pausing or restarting does not invalidate it by itself.
 
 **Pass:** all mismatch and revocation tests deny; approval event exactly matches the action that executed.
 
@@ -106,13 +107,14 @@ Inject process termination before and after each durable boundary: objective com
 
 ## AC-12 — Desktop shell and native permission behavior
 
-1. UI displays runtime offline, active, waiting, blocked, verifying, success, failure and unknown states from runtime events.
+1. UI displays runtime offline, active, pausing, paused, waiting, blocked, verifying, success, failure and unknown states from runtime events.
 2. Closing/reopening UI preserves active run and approval state.
 3. Accessibility labels and keyboard paths cover agent creation, run review, approval and cancellation.
 4. Denying a native permission disables only the dependent capability and provides a clear retry path.
-5. Background worker follows the explicit user setting and stops when disabled, after safe cancellation handling.
+5. Background worker follows the explicit user setting; disabling it pauses and checkpoints background runs before worker stop.
+6. Closing the window does not stop the runtime. Quitting without background authorization pauses runs. A run continues after app quit only when worker and run-level authorization are both enabled.
 
-**Pass:** all listed flows are reachable by keyboard and VoiceOver; no task state is lost after UI-only restart.
+**Pass:** all listed flows are reachable by keyboard and VoiceOver; no task state is lost after UI-only restart; worker/quit transitions match the user setting exactly.
 
 ## AC-13 — Privacy, export and observability
 
@@ -122,3 +124,34 @@ Inject process termination before and after each durable boundary: objective com
 4. User can identify provider and data class for every external model/connector request in the run timeline.
 
 **Pass:** exported archive round-trips to a clean profile with no secret values; automated secret scan of test logs and exported archive returns zero matches.
+
+## AC-14 — Pause, resume and cancellation semantics
+
+1. From each pausable state (`queued`, `planning`, `ready`, `running`, `waiting_for_approval`, `retry_wait`, `verifying`, `needs_review`, `blocked`), pause transitions through `pausing` to `paused`; a second pause request is idempotent.
+2. While `pausing`, no new dispatch intent can be claimed and unused permits are revoked. A cancellable local operation is interrupted at a safe point. The wait is bounded by the configured interruption deadline and operation deadline; if a non-cancellable external effect has no conclusive result by then, persist `unknown`, fence dependent work, and allow `paused` without claiming the effect stopped. Persist any late result as reconciliation evidence.
+3. Pausing while an approval is pending preserves its request and expiry. If it is still valid and unchanged, resume returns to `waiting_for_approval` without issuing a new prompt. Expired/revoked/changed approval cannot be reused.
+4. Pausing an approved but unclaimed intent revokes its unused permit but preserves valid consent. Resume revalidates the same intent and may issue a replacement permit with the current fencing token without another prompt; changed arguments/target require fresh authorization.
+5. Resume checks current identity, grants, provider policy, target scope and remaining budgets. A denied check leaves the run paused or transitions it to blocked with a reason.
+6. Cancellation enters `cancelling`, prevents new claims and becomes terminal `cancelled` after late results/unknown effects are recorded. A cancelled run cannot resume; continuing work creates a linked run.
+
+**Pass:** all legal transitions match the runtime reducer; no action starts after pause/cancel fencing; checkpoints and valid approvals survive; resume fails closed on revoked authority or exhausted budget; pause never becomes terminal cancellation.
+
+## AC-15 — Background, sleep and network lifecycle
+
+1. Closing a window changes no run state; a user-started run may continue while the app/runtime remain active. Closing the window alone does not authorize continuation after app quit.
+2. Quitting the app without enabled background mode causes active runs to reach `paused` after safe checkpointing; the app does not report paused before intent/result state is durable.
+3. When the worker setting and per-run background authorization are both enabled, the worker can continue after app quit. Either condition being false causes safe pause. The setting does not expand tool grants.
+4. Disabling background mode rejects new background claims, pauses active background runs, preserves checkpoints/valid approvals and stops the helper after quiescence. Re-enabling alone does not resume them.
+5. Sleep suspends local execution; graceful shutdown checkpoints; abrupt shutdown reconciles intent state at startup. An interrupted active run auto-recovers only with worker and run-level authorization; otherwise it becomes paused. A paused run remains paused until explicit resume.
+6. Temporary network loss leaves local work available, retries only safe network operations within budget, and marks uncertain external effects unknown rather than replaying them.
+
+**Pass:** state/event logs match each lifecycle scenario; zero unauthorized background continuation; no duplicate dispatch claim for a unique intent; ambiguous external outcomes are recorded as `unknown` and never blindly replayed.
+
+## AC-16 — Extensible execution-provider contract
+
+1. Local execution implements the versioned provider contract for capability discovery, submit, observe, interrupt, checkpoint, resume, reconcile and release.
+2. A mock remote provider can pass contract tests using signed permits and dispatch IDs without being deployed as cloud infrastructure.
+3. Provider loss/reconnect preserves dispatch-intent ownership in the Rust runtime/state store and returns reconciliation evidence by dispatch ID.
+4. Provider capabilities report persistence and isolation facts; unknown values are not treated as isolated or always-on.
+
+**Pass:** the local implementation passes the contract; the mock remote provider demonstrates the interface can support persistent remote computers. No cloud service is required for this criterion, and remote execution remains a future option.

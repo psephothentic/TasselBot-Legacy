@@ -12,27 +12,31 @@ Use a durable run state machine. Persist transitions before performing external 
 
 ```text
 draft → queued → planning → ready → running
-                              ↘ waiting_for_approval
-running → verifying → completed
-   ↘ retry_wait       ↘ needs_review
-   ↘ blocked          ↘ failed
-   ↘ cancelling → cancelled
+  │       │         │        │        ├→ verifying → completed
+  │       │         │        │        ├→ waiting_for_approval
+  │       │         │        │        ├→ retry_wait
+  └───────┴─────────┴────────┴────────┴→ pausing → paused
+                                              └→ cancelling → cancelled
 ```
 
 | State | Meaning | Allowed next transitions |
 |---|---|---|
-| `draft` | Objective and success conditions are editable. | `queued`, `cancelled` |
-| `queued` | Execution record is durable and waiting for a worker lease. | `planning`, `cancelled` |
-| `planning` | Plan proposal is built and checked against tools, budget and risk. | `ready`, `blocked`, `cancelled` |
-| `ready` | Current plan revision passes static checks. | `running`, `waiting_for_approval`, `cancelled` |
-| `running` | A worker owns a lease and may execute approved steps. | `verifying`, `retry_wait`, `waiting_for_approval`, `blocked`, `cancelling`, `failed` |
-| `waiting_for_approval` | A specific operation is paused for user decision. | `running`, `blocked`, `cancelled` |
-| `retry_wait` | A transient failure qualifies for bounded retry. | `running`, `blocked`, `cancelled` |
-| `verifying` | Deterministic and model-assisted acceptance checks are running. | `completed`, `running`, `needs_review`, `failed` |
-| `needs_review` | Evidence is incomplete or conflicts with a success condition. | `running`, `completed`, `cancelled` |
-| `blocked` | Policy, missing information, unavailable capability or unrecoverable dependency prevents progress. | `planning`, `running`, `cancelled` |
-| `cancelling` | Cancellation requested; current safe interruption point is being reached. | `cancelled`, `needs_review`, `failed` |
-| `completed` / `failed` / `cancelled` | Terminal outcomes. | New run or explicit resume creates a linked run revision. |
+| `draft` | Objective and success conditions are editable; no run has begun. | `queued`, `cancelled` |
+| `queued` | Execution record is durable and waiting for a worker lease. | `planning`, `pausing`, `cancelling` |
+| `planning` | Plan proposal is built and checked against tools, budget and risk. | `ready`, `blocked`, `pausing`, `cancelling`, `failed` |
+| `ready` | Current plan revision passes static checks. | `running`, `waiting_for_approval`, `pausing`, `cancelling` |
+| `running` | A worker owns a lease and may execute approved steps. | `verifying`, `retry_wait`, `waiting_for_approval`, `blocked`, `pausing`, `cancelling`, `failed` |
+| `waiting_for_approval` | A specific request is waiting for user approval. | `running`, `blocked`, `pausing`, `cancelling` |
+| `retry_wait` | A transient failure qualifies for bounded retry. | `running`, `blocked`, `pausing`, `cancelling` |
+| `verifying` | Deterministic and model-assisted acceptance checks are running. | `completed`, `running`, `needs_review`, `pausing`, `cancelling`, `failed` |
+| `needs_review` | Evidence is incomplete or conflicts with a success condition. | `planning`, `running`, `completed`, `pausing`, `cancelling` |
+| `blocked` | Policy, missing information or unavailable capability prevents progress. | `planning`, `running`, `pausing`, `cancelling` |
+| `pausing` | Pause requested; no new dispatch may start while active work reaches a safe interruption point and state is checkpointed. | `paused`, `cancelling`, `failed` |
+| `paused` | Nonterminal control-plane quiescence: no new dispatch can start, a durable checkpoint exists, and each in-flight operation is settled or recorded as `unknown` before dependent work is fenced. | Checkpoint-derived `planning`, `ready`, `running`, `waiting_for_approval`, `retry_wait`, `verifying`, `blocked`, `needs_review`; or `cancelling` |
+| `cancelling` | Cancellation requested; no new dispatch may start while current effects are settled or recorded as unknown. | `cancelled`, `failed` |
+| `completed` / `failed` / `cancelled` | Terminal outcomes. | No transitions; a new run is linked to the previous run and checkpoint. |
+
+Pause is accepted from `queued`, `planning`, `ready`, `running`, `waiting_for_approval`, `retry_wait`, `verifying`, `needs_review` and `blocked`. Repeated pause requests while `pausing` or `paused` are idempotent. `draft` and terminal/cancelling states are not pausable. `paused` is reversible; `cancelled` is terminal. Resuming a paused run continues that run; a terminal run cannot resume, and continuation after a terminal outcome creates a linked run.
 
 **[INF]** A terminal record is immutable; a resumed objective creates a child run with a parent link and checkpoint reference. **[SC]** Hermes’ cron ledger makes terminal statuses immutable and records ambiguous interrupted attempts as `unknown`; TasselBot should apply that caution to all external effects, not just schedules.
 
@@ -88,13 +92,28 @@ Track confidence and evidence separately. If user data is missing or provider ou
 
 **[SC]** Hermes has model-call budget logic and repetition monitoring, but its call cap is documented as unlimited by default. TasselBot should enforce finite defaults and user-adjustable upper bounds.
 
-## Checkpointing, interruption and cancellation
+## Checkpointing, pause, resume and cancellation
 
-Checkpoint after objective creation, every accepted plan revision, before dispatching an external effect, after tool result persistence, after approval, at subagent handoff and after verification. Each checkpoint includes schema version, plan revision, owner lease, last completed event sequence, outstanding approvals and unresolved external-effect IDs.
+Checkpoint after objective creation, every accepted plan revision, before durable dispatch intent, after result persistence, after approval, at subagent handoff and after verification. Each checkpoint includes schema version, plan revision, owner lease/fencing token, last completed event sequence, pending approval IDs and expiry, budget remaining and unresolved external-effect IDs.
 
-Cancellation is cooperative and idempotent. It prevents new actions immediately, signals the active provider/tool, records the cancellation request, then waits for a safe point. Do not report `cancelled` when an external side effect may already have completed; use `needs_review` or an action outcome of `unknown`.
+**Pause:** the request moves the run to `pausing`, fences new dispatch claims and revokes unused permits. The underlying still-valid grant/approval is retained. A committed `authorized` intent that has never been claimed can receive a replacement permit for the same intent after resume revalidation; its arguments and scope cannot change. It signals cancellable local work and waits for a provider/adapter safe-point acknowledgement, bounded by the configured interruption deadline and remaining operation deadline. If the deadline expires without a conclusive result, the runtime records the effect as `unknown`, fences dependent work and may reach `paused`; it does not claim the external operation stopped. A late result is durably recorded as reconciliation evidence. The paused run retains its checkpoint and any still-valid pending approval. Pause is nonterminal and does not require another user approval merely because execution was interrupted.
+
+**Resume:** `paused` is durable and does not auto-resume after service restart. Resume first revalidates identity, capability grants, target scope, provider policy, pending approval validity and remaining budgets. If checks pass, the run returns to the checkpoint-derived state. An unanswered, unexpired approval for the unchanged canonical request returns to `waiting_for_approval`; an expired, revoked or changed approval requires a new decision. A previously approved but unclaimed intent may receive a replacement permit under the same intent ID without another prompt if its approval/grant is still valid and the request is unchanged. If permission or budget checks fail, remain paused or transition to `blocked` with a specific reason. Reconcile unresolved external effects before dependent work resumes; if unresolved, transition to `needs_review`.
+
+**Cancellation:** cancellation is a distinct, terminal request. It transitions to `cancelling`, prevents new dispatch, revokes unused permits and asks active operations to stop safely. The runtime persists late results or an `unknown` effect outcome, then transitions to `cancelled`. A cancelled run cannot resume; continuing the objective requires a linked new run after review. This does not claim that a remote side effect was undone.
 
 **[SC]** Hermes uses explicit cron attempt states and subagent heartbeats. These patterns support checkpoint and owner-liveness tracking; TasselBot’s checkpoint schema and user-facing status remain independent design choices.
+
+## Background execution lifecycle
+
+- **Close a window:** closes only that window. A run the user already started may continue while the desktop app/runtime remain active. Window close alone does not authorize a worker to continue after app quit.
+- **Quit the desktop app:** without an enabled background worker, request safe pause for active runs and exit after they are checkpointed. With background enabled, only runs individually authorized for background execution continue after app quit.
+- **Enable background execution:** an explicit user setting allows the signed per-user Rust worker to survive app quit and, if separately selected, start at login. It does not expand tool grants. Each run or routine must also be eligible for background execution.
+- **Disable background execution:** reject new background claims, move active background runs through `pausing` to `paused`, preserve checkpoints and valid approvals, then stop the helper after quiescence. Re-enabling does not itself resume paused runs.
+- **Computer sleep or shutdown:** sleep suspends local work; graceful shutdown requests checkpoint/pause. After wake or startup, reconcile outstanding intents first. An interrupted active run auto-recovers only if background execution and that run’s background authorization are still enabled; otherwise it reaches `paused`. Already-paused runs never auto-resume. Abrupt power loss may leave an outcome unknown. Scheduled occurrences use their declared catch-up policy.
+- **Temporary network loss:** local work may continue. Network-dependent work enters bounded `retry_wait` or `blocked`; a request whose effect may have reached a provider is reconciled and never blindly replayed. On reconnect, permission and budget checks run before continuing.
+
+An extensible `ExecutionProvider` interface supports the local worker now and can later support persistent remote computers or always-on execution. A future remote provider is not implemented here or excluded by this interface; the Rust runtime/state store remains the dispatch authority. If TasselBot later needs execution while the local machine is off, a Rust runtime/state-store service must be placed with the remote provider so it can own dispatch intents while the local app is unavailable.
 
 ## Scheduling and event triggers
 
