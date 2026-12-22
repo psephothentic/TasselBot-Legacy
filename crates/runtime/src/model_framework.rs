@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -91,6 +92,8 @@ pub struct ConnectionConfig {
     pub free_only: bool,
     pub credential_env: Option<String>,
     #[serde(default)]
+    pub use_credential_store: bool,
+    #[serde(default)]
     pub region: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -144,7 +147,63 @@ struct Connection {
 }
 
 impl Connection {
-    fn request(&self, method: Method, route: &str) -> Result<reqwest::RequestBuilder, Error> {
+    async fn resolve_secret(
+        &self,
+        store: &dyn auth::CredentialStore,
+    ) -> Result<Option<auth::StoredCredential>, Error> {
+        if let Some(cred) = store.load(&self.config.id)? {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if cred.is_expired(now_ms) {
+                if let auth::StoredCredential::OAuthToken {
+                    refresh_token: Some(_),
+                    ..
+                } = &cred
+                {
+                    let refreshed = auth::refresh_oauth_token(&self.endpoint.client, &cred).await?;
+                    store.save(&self.config.id, &refreshed)?;
+                    return Ok(Some(refreshed));
+                }
+                return Err(Error::AuthenticationRequired);
+            }
+            return Ok(Some(cred));
+        }
+        if let Some(key) = &self.config.credential_env {
+            let secret = std::env::var(key).map_err(|_| Error::AuthenticationRequired)?;
+            if secret.trim().is_empty() || secret.len() > 8192 {
+                return Err(Error::AuthenticationRequired);
+            }
+            if self.config.protocol == Protocol::AmazonBedrock
+                && let Some((ak, rest)) = secret.split_once(':')
+            {
+                let (sk, token) = match rest.split_once(':') {
+                    Some((s, t)) => (s, Some(t.to_owned())),
+                    None => (rest, None),
+                };
+                return Ok(Some(auth::StoredCredential::AwsIam {
+                    access_key_id: ak.to_owned(),
+                    secret_access_key: sk.to_owned(),
+                    session_token: token,
+                    region: self
+                        .config
+                        .region
+                        .clone()
+                        .unwrap_or_else(|| "us-east-1".to_owned()),
+                }));
+            }
+            return Ok(Some(auth::StoredCredential::ApiKey { key: secret }));
+        }
+        if self.config.loopback {
+            return Ok(None);
+        }
+        Err(Error::AuthenticationRequired)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        route: &str,
+        store: &dyn auth::CredentialStore,
+    ) -> Result<reqwest::RequestBuilder, Error> {
         let mut url = self.endpoint.url(route);
         if self.config.protocol == Protocol::AzureOpenai {
             let version = self.config.api_version.as_deref().unwrap_or("2024-10-21");
@@ -154,8 +213,16 @@ impl Connection {
         if self.config.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        if let Some(key) = &self.config.credential_env {
-            let secret = std::env::var(key).map_err(|_| Error::AuthenticationRequired)?;
+        if let Some(cred) = self.resolve_secret(store).await? {
+            let secret = match cred {
+                auth::StoredCredential::ApiKey { key } => key,
+                auth::StoredCredential::OAuthToken { access_token, .. }
+                | auth::StoredCredential::GoogleAdc { access_token, .. } => access_token,
+                auth::StoredCredential::Keyless => return Ok(request),
+                auth::StoredCredential::AwsIam { .. } | auth::StoredCredential::CliSession => {
+                    return Err(Error::AuthenticationRequired);
+                }
+            };
             if secret.trim().is_empty() || secret.len() > 8192 {
                 return Err(Error::AuthenticationRequired);
             }
@@ -173,31 +240,41 @@ impl Connection {
         Ok(request)
     }
 
-    fn bedrock_request(&self, route: &str, body: &[u8]) -> Result<reqwest::RequestBuilder, Error> {
+    async fn bedrock_request(
+        &self,
+        route: &str,
+        body: &[u8],
+        store: &dyn auth::CredentialStore,
+    ) -> Result<reqwest::RequestBuilder, Error> {
         let url = self.endpoint.url(route);
         let mut req = self.endpoint.client.request(Method::POST, url.clone());
-        if let Some(key_env) = self.config.credential_env.as_deref() {
-            let secret = std::env::var(key_env).map_err(|_| Error::AuthenticationRequired)?;
-            if secret.trim().is_empty() || secret.len() > 8192 {
-                return Err(Error::AuthenticationRequired);
+        if let Some(cred) = self.resolve_secret(store).await? {
+            match cred {
+                auth::StoredCredential::AwsIam {
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                    region,
+                } => {
+                    let headers = auth::sign_bedrock_request(
+                        &Method::POST,
+                        &url,
+                        body,
+                        &access_key_id,
+                        &secret_access_key,
+                        session_token.as_deref(),
+                        &region,
+                    )?;
+                    req = req.headers(headers);
+                }
+                auth::StoredCredential::ApiKey { key } => {
+                    let mut header = HeaderValue::try_from(format!("Bearer {key}"))
+                        .map_err(|_| Error::AuthenticationRequired)?;
+                    header.set_sensitive(true);
+                    req = req.header(AUTHORIZATION, header);
+                }
+                _ => return Err(Error::AuthenticationRequired),
             }
-            if let Some((ak, rest)) = secret.split_once(':') {
-                let (sk, token) = match rest.split_once(':') {
-                    Some((s, t)) => (s, Some(t)),
-                    None => (rest, None),
-                };
-                let region = self.config.region.as_deref().unwrap_or("us-east-1");
-                let headers =
-                    auth::sign_bedrock_request(&Method::POST, &url, body, ak, sk, token, region)?;
-                req = req.headers(headers);
-            } else {
-                let mut header = HeaderValue::try_from(format!("Bearer {secret}"))
-                    .map_err(|_| Error::AuthenticationRequired)?;
-                header.set_sensitive(true);
-                req = req.header(AUTHORIZATION, header);
-            }
-        } else if !self.config.loopback {
-            return Err(Error::AuthenticationRequired);
         }
         Ok(req.body(body.to_vec()))
     }
@@ -210,10 +287,18 @@ pub struct ModelFramework {
     route: Vec<Target>,
     retries: u8,
     caps: ModelCapabilities,
+    credentials: Arc<dyn auth::CredentialStore>,
 }
 
 impl ModelFramework {
     pub fn from_file(path: &Path) -> Result<Self, Error> {
+        Self::from_file_with_store(path, default_credential_store())
+    }
+
+    pub fn from_file_with_store(
+        path: &Path,
+        credentials: Arc<dyn auth::CredentialStore>,
+    ) -> Result<Self, Error> {
         use std::io::Read;
         let file =
             std::fs::File::open(path).map_err(|_| invalid("could not open model configuration"))?;
@@ -221,10 +306,17 @@ impl ModelFramework {
         file.take(MAX_CONFIG + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| invalid("could not read model configuration"))?;
-        Self::from_json(&bytes)
+        Self::from_json_with_store(&bytes, credentials)
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_json_with_store(bytes, default_credential_store())
+    }
+
+    pub fn from_json_with_store(
+        bytes: &[u8],
+        credential_store: Arc<dyn auth::CredentialStore>,
+    ) -> Result<Self, Error> {
         if bytes.len() as u64 > MAX_CONFIG {
             return Err(invalid("model configuration exceeds size limit"));
         }
@@ -248,6 +340,11 @@ impl ModelFramework {
             {
                 return Err(invalid("invalid or duplicate model connection"));
             }
+            if config.protocol == Protocol::LocalCli {
+                return Err(invalid(
+                    "local CLI agent execution is disabled until it satisfies runtime isolation, cancellation, and policy-broker contracts",
+                ));
+            }
             let resolved_base = resolve_connection_base(&config)?;
             let endpoint = Endpoint::new(&resolved_base, config.loopback)?;
             if let Some(key) = &config.credential_env {
@@ -258,7 +355,7 @@ impl ModelFramework {
                         && name
                             .bytes()
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-                }) || (!endpoint.tls() && config.protocol != Protocol::LocalCli)
+                }) || !endpoint.tls()
                 {
                     return Err(invalid(
                         "credential references require a dedicated model key and HTTPS",
@@ -273,7 +370,7 @@ impl ModelFramework {
                         "credential reference cannot be shared across origins",
                     ));
                 }
-            } else if !config.loopback && config.protocol != Protocol::LocalCli {
+            } else if !config.loopback && !config.use_credential_store {
                 return Err(invalid("remote connections require a credential reference"));
             }
             let mut ids = HashSet::new();
@@ -291,9 +388,9 @@ impl ModelFramework {
                             )))
                     || (config.free_only
                         && (!card.id.ends_with(":free")
-                            || card.price.as_ref().is_some_and(|p| {
-                                p.input_usd_micros_per_million > 0
-                                    || p.output_usd_micros_per_million > 0
+                            || !card.price.as_ref().is_some_and(|p| {
+                                p.input_usd_micros_per_million == 0
+                                    && p.output_usd_micros_per_million == 0
                             })))
                 {
                     return Err(invalid("invalid model card or reasoning effort"));
@@ -348,6 +445,7 @@ impl ModelFramework {
                 tool_call_output: true,
                 streaming_output: true,
             },
+            credentials: credential_store,
         })
     }
 
@@ -368,7 +466,8 @@ impl ModelFramework {
             .ok_or_else(|| invalid("unknown model connection"))?;
         timeout(Duration::from_secs(15), async {
             let mut response = connection
-                .request(Method::GET, "models")?
+                .request(Method::GET, "models", self.credentials.as_ref())
+                .await?
                 .send()
                 .await
                 .map_err(network)?;
@@ -544,10 +643,13 @@ impl ModelFramework {
                 let req_builder = if protocol == Protocol::AmazonBedrock {
                     let body = serde_json::to_vec(&payload)
                         .map_err(|_| invalid("invalid bedrock payload"))?;
-                    connection.bedrock_request(&route, &body)?
+                    connection
+                        .bedrock_request(&route, &body, self.credentials.as_ref())
+                        .await?
                 } else {
                     connection
-                        .request(Method::POST, &route)?
+                        .request(Method::POST, &route, self.credentials.as_ref())
+                        .await?
                         .header("accept", "text/event-stream")
                         .json(&payload)
                 };
@@ -713,6 +815,17 @@ fn network(error: reqwest::Error) -> Error {
         Error::Timeout
     } else {
         Error::Unavailable("HTTP transport failed".into())
+    }
+}
+
+pub fn default_credential_store() -> Arc<dyn auth::CredentialStore> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(auth::MacOsKeychainStore::default())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(auth::InMemoryCredentialStore::default())
     }
 }
 

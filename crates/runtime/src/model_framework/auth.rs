@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    process::Command,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -105,8 +104,8 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 }
 
-/// Secure macOS Keychain storage backed by `/usr/bin/security`.
-/// Secrets are passed via `-w` or hex-encoded JSON and never logged.
+/// Secure macOS Keychain storage backed directly by Security.framework FFI.
+/// No secrets are ever passed through command-line arguments or subprocesses.
 pub struct MacOsKeychainStore {
     service: String,
 }
@@ -119,67 +118,289 @@ impl Default for MacOsKeychainStore {
     }
 }
 
+impl MacOsKeychainStore {
+    pub fn with_service(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_keychain {
+    use super::*;
+    use libc::{c_char, c_void};
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type OSStatus = i32;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecAttrAccessible: CFTypeRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFTypeRef;
+        static kSecValueData: CFTypeRef;
+        static kSecReturnData: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitOne: CFTypeRef;
+
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+        -> OSStatus;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+    }
+
+    struct CfOwned(CFTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cf_str(s: &str) -> Result<CfOwned, Error> {
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        if ptr.is_null() {
+            return Err(Error::Unavailable(
+                "CoreFoundation string allocation failed".into(),
+            ));
+        }
+        Ok(CfOwned(ptr))
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfOwned, Error> {
+        let ptr =
+            unsafe { CFDataCreate(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as CFIndex) };
+        if ptr.is_null() {
+            return Err(Error::Unavailable(
+                "CoreFoundation data allocation failed".into(),
+            ));
+        }
+        Ok(CfOwned(ptr))
+    }
+
+    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfOwned, Error> {
+        let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
+        let ptr = unsafe {
+            CFDictionaryCreate(
+                kCFAllocatorDefault,
+                keys.as_ptr(),
+                vals.as_ptr(),
+                pairs.len() as CFIndex,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        };
+        if ptr.is_null() {
+            return Err(Error::Unavailable(
+                "CoreFoundation dict allocation failed".into(),
+            ));
+        }
+        Ok(CfOwned(ptr))
+    }
+
+    pub fn save_item(service: &str, account: &str, secret_bytes: &[u8]) -> Result<(), Error> {
+        let svc = cf_str(service)?;
+        let acct = cf_str(account)?;
+        let data = cf_data(secret_bytes)?;
+        let add_attrs = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, svc.0),
+                (kSecAttrAccount, acct.0),
+                (
+                    kSecAttrAccessible,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                ),
+                (kSecValueData, data.0),
+            ])?
+        };
+        let status = unsafe { SecItemAdd(add_attrs.0, std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            let query = unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecAttrService, svc.0),
+                    (kSecAttrAccount, acct.0),
+                ])?
+            };
+            let update = unsafe { cf_dict(&[(kSecValueData, data.0)])? };
+            let upd = unsafe { SecItemUpdate(query.0, update.0) };
+            if upd == ERR_SEC_SUCCESS {
+                return Ok(());
+            }
+            return Err(Error::Unavailable(format!(
+                "macOS keychain update failed (OSStatus {upd})"
+            )));
+        }
+        let _ = std::mem::size_of::<c_char>();
+        Err(Error::Unavailable(format!(
+            "macOS keychain write failed (OSStatus {status})"
+        )))
+    }
+
+    pub fn load_item(service: &str, account: &str) -> Result<Option<Vec<u8>>, Error> {
+        let svc = cf_str(service)?;
+        let acct = cf_str(account)?;
+        let query = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, svc.0),
+                (kSecAttrAccount, acct.0),
+                (kSecReturnData, kCFBooleanTrue),
+                (kSecMatchLimit, kSecMatchLimitOne),
+            ])?
+        };
+        let mut result: CFTypeRef = std::ptr::null();
+        let status = unsafe { SecItemCopyMatching(query.0, &raw mut result) };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERR_SEC_SUCCESS {
+            return Err(Error::Unavailable(format!(
+                "macOS keychain read failed (OSStatus {status})"
+            )));
+        }
+        let owned = CfOwned(result);
+        let len = unsafe { CFDataGetLength(owned.0) };
+        if !(0..=64 * 1024).contains(&len) {
+            return Err(Error::InvalidResponse("invalid keychain item size".into()));
+        }
+        let ptr = unsafe { CFDataGetBytePtr(owned.0) };
+        if ptr.is_null() && len > 0 {
+            return Err(Error::InvalidResponse("null keychain data pointer".into()));
+        }
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec()
+        };
+        Ok(Some(bytes))
+    }
+
+    pub fn delete_item(service: &str, account: &str) -> Result<(), Error> {
+        let svc = cf_str(service)?;
+        let acct = cf_str(account)?;
+        let query = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, svc.0),
+                (kSecAttrAccount, acct.0),
+            ])?
+        };
+        let status = unsafe { SecItemDelete(query.0) };
+        if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(Error::Unavailable(format!(
+                "macOS keychain delete failed (OSStatus {status})"
+            )))
+        }
+    }
+}
+
 impl CredentialStore for MacOsKeychainStore {
     fn save(&self, connection_id: &str, credential: &StoredCredential) -> Result<(), Error> {
-        let encoded = hex::encode(
-            serde_json::to_vec(credential)
-                .map_err(|_| invalid("failed to serialize credential"))?,
-        );
-        let output = Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-a",
-                connection_id,
-                "-s",
-                &self.service,
-                "-w",
-                &encoded,
-            ])
-            .output()
-            .map_err(|_| Error::Unavailable("macOS keychain unavailable".into()))?;
-        if !output.status.success() {
-            return Err(Error::Unavailable("macOS keychain write failed".into()));
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = serde_json::to_vec(credential)
+                .map_err(|_| invalid("failed to serialize credential"))?;
+            macos_keychain::save_item(&self.service, connection_id, &bytes)
         }
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (connection_id, credential);
+            Err(Error::Unavailable(
+                "macOS keychain is only available on macOS".into(),
+            ))
+        }
     }
 
     fn load(&self, connection_id: &str) -> Result<Option<StoredCredential>, Error> {
-        let output = Command::new("/usr/bin/security")
-            .args([
-                "find-generic-password",
-                "-a",
-                connection_id,
-                "-s",
-                &self.service,
-                "-w",
-            ])
-            .output()
-            .map_err(|_| Error::Unavailable("macOS keychain unavailable".into()))?;
-        if !output.status.success() {
-            return Ok(None);
+        #[cfg(target_os = "macos")]
+        {
+            let Some(bytes) = macos_keychain::load_item(&self.service, connection_id)? else {
+                return Ok(None);
+            };
+            let cred = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::InvalidResponse("invalid keychain credential".into()))?;
+            Ok(Some(cred))
         }
-        let raw = String::from_utf8(output.stdout)
-            .map_err(|_| Error::InvalidResponse("invalid keychain encoding".into()))?;
-        let trimmed = raw.trim();
-        let bytes = hex::decode(trimmed)
-            .map_err(|_| Error::InvalidResponse("invalid keychain payload".into()))?;
-        let cred = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidResponse("invalid keychain credential".into()))?;
-        Ok(Some(cred))
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = connection_id;
+            Err(Error::Unavailable(
+                "macOS keychain is only available on macOS".into(),
+            ))
+        }
     }
 
     fn delete(&self, connection_id: &str) -> Result<(), Error> {
-        let _ = Command::new("/usr/bin/security")
-            .args([
-                "delete-generic-password",
-                "-a",
-                connection_id,
-                "-s",
-                &self.service,
-            ])
-            .output();
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            macos_keychain::delete_item(&self.service, connection_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = connection_id;
+            Ok(())
+        }
     }
 }
 

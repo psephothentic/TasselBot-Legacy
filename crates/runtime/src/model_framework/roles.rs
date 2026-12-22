@@ -1,13 +1,19 @@
 //! Model role routing, advisory-only approval assessment, and backend configuration CRUD.
 
 use super::{
-    Config, ConnectionConfig, Effort, Error, ModelFramework, Target,
+    Config, ConnectionConfig, Effort, Error, MAX_CONFIG, ModelFramework, Target,
     auth::CredentialStore,
     catalog::{ProviderDescriptor, SupportStatus, capability_matrix, lookup_provider},
-    invalid,
+    default_credential_store, invalid,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -90,16 +96,23 @@ pub struct ConnectionSummary {
     pub model_ids: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedModelSettings {
+    config: Config,
+    roles: RoleRoutingConfig,
+}
+
 /// Backend registry manager for adding, validating, listing, updating, and disconnecting
 /// provider connections and managing role routes without storing raw secrets in config.
 pub struct ModelRegistryManager {
     config: Config,
     roles: RoleRoutingConfig,
-    credentials: Box<dyn CredentialStore>,
+    credentials: Arc<dyn CredentialStore>,
+    backing_path: Option<PathBuf>,
 }
 
 impl ModelRegistryManager {
-    pub fn new(credentials: Box<dyn CredentialStore>) -> Self {
+    pub fn new(credentials: Arc<dyn CredentialStore>) -> Self {
         Self {
             config: Config {
                 connections: Vec::new(),
@@ -108,7 +121,101 @@ impl ModelRegistryManager {
             },
             roles: RoleRoutingConfig::default(),
             credentials,
+            backing_path: None,
         }
+    }
+
+    pub fn open(path: &Path, credentials: Arc<dyn CredentialStore>) -> Result<Self, Error> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(invalid("refusing symlink model settings file"));
+        }
+        if !path.exists() {
+            return Ok(Self {
+                config: Config {
+                    connections: Vec::new(),
+                    route: Vec::new(),
+                    retries_per_target: 0,
+                },
+                roles: RoleRoutingConfig::default(),
+                credentials,
+                backing_path: Some(path.to_path_buf()),
+            });
+        }
+        let file =
+            std::fs::File::open(path).map_err(|_| invalid("could not open model settings"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("could not read model settings"))?;
+        if bytes.len() as u64 > MAX_CONFIG {
+            return Err(invalid("model settings exceed size limit"));
+        }
+        let persisted: PersistedModelSettings =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid model settings"))?;
+        let mut mgr = Self {
+            config: persisted.config,
+            roles: persisted.roles,
+            credentials,
+            backing_path: Some(path.to_path_buf()),
+        };
+        for conn in &mgr.config.connections {
+            mgr.validate_connection_entry(conn)?;
+        }
+        mgr.sync_default_route();
+        Ok(mgr)
+    }
+
+    pub fn with_default_store(path: &Path) -> Result<Self, Error> {
+        Self::open(path, default_credential_store())
+    }
+
+    pub fn save(&self) -> Result<(), Error> {
+        let Some(path) = &self.backing_path else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("model settings path has no parent"))?;
+        let temp = parent.join(format!(".models-{}.tmp", uuid::Uuid::new_v4()));
+        let payload = serde_json::to_vec_pretty(&PersistedModelSettings {
+            config: self.config.clone(),
+            roles: self.roles.clone(),
+        })
+        .map_err(|_| invalid("failed to serialize model settings"))?;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+                .map_err(|_| {
+                    Error::Unavailable("failed to create model settings temp file".into())
+                })?
+        };
+        #[cfg(not(unix))]
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|_| Error::Unavailable("failed to create model settings temp file".into()))?;
+        file.write_all(&payload)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Error::Unavailable("failed to write model settings".into()))?;
+        std::fs::rename(&temp, path)
+            .map_err(|_| Error::Unavailable("failed to commit model settings".into()))?;
+        Ok(())
+    }
+
+    pub fn has_active_route(&self) -> bool {
+        !self.config.route.is_empty()
+    }
+
+    pub fn credential_store(&self) -> Arc<dyn CredentialStore> {
+        Arc::clone(&self.credentials)
     }
 
     pub fn capability_matrix(&self) -> &'static [ProviderDescriptor] {
@@ -122,6 +229,7 @@ impl ModelRegistryManager {
         self.validate_connection_entry(&conn)?;
         self.config.connections.push(conn);
         self.sync_default_route();
+        self.save()?;
         Ok(())
     }
 
@@ -135,6 +243,7 @@ impl ModelRegistryManager {
             .ok_or_else(|| invalid("unknown model connection"))?;
         *slot = conn;
         self.sync_default_route();
+        self.save()?;
         Ok(())
     }
 
@@ -187,21 +296,25 @@ impl ModelRegistryManager {
             .agent_overrides
             .retain(|_, t| t.connection != connection_id);
         self.sync_default_route();
+        self.save()?;
         Ok(())
     }
 
     pub fn list_connections(&self) -> Result<Vec<ConnectionSummary>, Error> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut out = Vec::with_capacity(self.config.connections.len());
         for conn in &self.config.connections {
             let descriptor = conn.provider.as_deref().and_then(lookup_provider);
             let blocked =
                 descriptor.is_some_and(|d| d.status == SupportStatus::UnsupportedOrBlocked);
+            let stored = self.credentials.load(&conn.id)?;
+            let has_stored = stored.as_ref().is_some_and(|cred| !cred.is_expired(now_ms));
             let has_cred = conn.loopback
                 || conn
                     .credential_env
                     .as_deref()
                     .is_some_and(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-                || self.credentials.load(&conn.id)?.is_some();
+                || has_stored;
             let status = if blocked {
                 ConnectionStatus::Blocked
             } else if has_cred {
@@ -239,6 +352,7 @@ impl ModelRegistryManager {
         }
         self.roles = roles;
         self.sync_default_route();
+        self.save()?;
         Ok(())
     }
 
@@ -304,7 +418,7 @@ impl ModelRegistryManager {
     pub fn build_framework(&self) -> Result<ModelFramework, Error> {
         let bytes = serde_json::to_vec(&self.config)
             .map_err(|_| invalid("failed to serialize model framework config"))?;
-        ModelFramework::from_json(&bytes)
+        ModelFramework::from_json_with_store(&bytes, Arc::clone(&self.credentials))
     }
 
     fn is_free_only_connection(&self, connection_id: &str) -> bool {
@@ -386,6 +500,12 @@ impl ModelRegistryManager {
                 connection: conn.id.clone(),
                 model: model.id.clone(),
             });
+        }
+        if let Some(first) = route.first() {
+            let free_only = self.is_free_only_connection(&first.connection);
+            if free_only {
+                route.retain(|t| self.is_free_only_connection(&t.connection));
+            }
         }
         self.config.route = route;
     }

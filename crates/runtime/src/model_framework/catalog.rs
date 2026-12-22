@@ -901,8 +901,8 @@ pub static PROVIDER_INVENTORY: &[ProviderDescriptor] = &[
         supports_images: false,
         supports_video: false,
         supports_free_only: false,
-        status: SupportStatus::ImplementedMockTested,
-        status_note: "Official local Claude CLI subprocess transport (--output-format stream-json) implemented and mock-tested.",
+        status: SupportStatus::UnsupportedOrBlocked,
+        status_note: "Disabled: external local agent CLI execution cannot satisfy runtime isolation, output limits, deadline/cancellation, or policy-broker boundaries.",
     },
     ProviderDescriptor {
         id: "digitalocean",

@@ -496,8 +496,8 @@ async fn split_reasoning_tags_do_not_appear_in_final_or_streamed_text() {
     server.await.unwrap();
 }
 
-#[test]
-fn credentials_and_endpoint_configurations_fail_closed() {
+#[tokio::test]
+async fn credentials_and_endpoint_configurations_fail_closed() {
     for url in [
         "https://name:pass@example.com/v1",
         "https://example.com/v1?key=value",
@@ -525,7 +525,13 @@ fn credentials_and_endpoint_configurations_fail_closed() {
     };
     // A missing reference is checked before DNS or an HTTP request is made.
     assert!(matches!(
-        remote.request(Method::GET, "models"),
+        remote
+            .request(
+                Method::GET,
+                "models",
+                &auth::InMemoryCredentialStore::default()
+            )
+            .await,
         Err(Error::AuthenticationRequired)
     ));
 }
@@ -765,7 +771,8 @@ async fn openrouter_structured_outputs_sse_comments_and_usage_only_chunks() {
                     "output_tokens": 256,
                     "stream_usage": true,
                     "structured_outputs": true,
-                    "require_parameters": true
+                    "require_parameters": true,
+                    "price": {"input_usd_micros_per_million": 0, "output_usd_micros_per_million": 0}
                 }]
             }],
             "route": [{"connection": "openrouter", "model": "vendor/model:free"}],
@@ -885,6 +892,7 @@ fn provider_inventory_covers_all_required_providers_and_blocks_chatgpt_sub() {
         "digitalocean",
     ];
     let matrix = catalog::capability_matrix();
+    assert_eq!(matrix.len(), 49);
     let mut ids = HashSet::new();
     for entry in matrix {
         assert!(ids.insert(entry.id), "duplicate provider {}", entry.id);
@@ -897,6 +905,8 @@ fn provider_inventory_covers_all_required_providers_and_blocks_chatgpt_sub() {
     }
     let codex = catalog::lookup_provider("openai-codex").unwrap();
     assert_eq!(codex.status, SupportStatus::UnsupportedOrBlocked);
+    let claude_cli = catalog::lookup_provider("claude-code").unwrap();
+    assert_eq!(claude_cli.status, SupportStatus::UnsupportedOrBlocked);
 }
 
 #[tokio::test]
@@ -1143,7 +1153,7 @@ async fn media_providers_handle_images_and_video_polling() {
 #[test]
 fn role_routing_crud_advisory_approval_and_free_only_isolation() {
     let mut mgr =
-        roles::ModelRegistryManager::new(Box::new(auth::InMemoryCredentialStore::default()));
+        roles::ModelRegistryManager::new(Arc::new(auth::InMemoryCredentialStore::default()));
     let free_conn = serde_json::from_value::<ConnectionConfig>(json!({
         "id": "or-free",
         "provider": "openrouter",
@@ -1151,7 +1161,12 @@ fn role_routing_crud_advisory_approval_and_free_only_isolation() {
         "loopback": true,
         "free_only": true,
         "base_url": "http://127.0.0.1:11434/v1",
-        "models": [{"id": "vendor/free:free", "context_tokens": 8192, "output_tokens": 512}]
+        "models": [{
+            "id": "vendor/free:free",
+            "context_tokens": 8192,
+            "output_tokens": 512,
+            "price": {"input_usd_micros_per_million": 0, "output_usd_micros_per_million": 0}
+        }]
     }))
     .unwrap();
     let paid_conn = serde_json::from_value::<ConnectionConfig>(json!({
@@ -1198,4 +1213,268 @@ fn role_routing_crud_advisory_approval_and_free_only_isolation() {
 
     mgr.disconnect_connection("local-paid").unwrap();
     assert_eq!(mgr.list_connections().unwrap().len(), 1);
+}
+
+#[test]
+fn free_only_rejects_unknown_pricing_and_paid_fallback_routes() {
+    let unknown_price = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "or-free",
+            "protocol": "compatible",
+            "loopback": true,
+            "free_only": true,
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": [{"id": "vendor/model:free", "context_tokens": 8192, "output_tokens": 512}]
+        }],
+        "route": [{"connection": "or-free", "model": "vendor/model:free"}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        ModelFramework::from_json(&unknown_price),
+        Err(Error::InvalidRequest(_))
+    ));
+
+    let mixed_route = serde_json::to_vec(&json!({
+        "connections": [
+            {
+                "id": "or-free",
+                "protocol": "compatible",
+                "loopback": true,
+                "free_only": true,
+                "base_url": "http://127.0.0.1:11434/v1",
+                "models": [{
+                    "id": "vendor/model:free",
+                    "context_tokens": 8192,
+                    "output_tokens": 512,
+                    "price": {"input_usd_micros_per_million": 0, "output_usd_micros_per_million": 0}
+                }]
+            },
+            {
+                "id": "paid",
+                "protocol": "compatible",
+                "loopback": true,
+                "free_only": false,
+                "base_url": "http://127.0.0.1:11435/v1",
+                "models": [{"id": "vendor/paid", "context_tokens": 8192, "output_tokens": 512}]
+            }
+        ],
+        "route": [
+            {"connection": "or-free", "model": "vendor/model:free"},
+            {"connection": "paid", "model": "vendor/paid"}
+        ]
+    }))
+    .unwrap();
+    assert!(matches!(
+        ModelFramework::from_json(&mixed_route),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn local_cli_execution_is_disabled_and_fails_closed() {
+    let cli_cfg = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "claude-cli",
+            "protocol": "local_cli",
+            "models": [{"id": "claude-sonnet-4-6", "context_tokens": 32768, "output_tokens": 1024}]
+        }],
+        "route": [{"connection": "claude-cli", "model": "claude-sonnet-4-6"}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        ModelFramework::from_json(&cli_cfg),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        protocols::run_local_cli("claude", "claude-sonnet-4-6", "cli", "req1", &[], None, &[])
+            .await,
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn credential_store_resolves_and_refreshes_expired_oauth_token() {
+    use auth::CredentialStore;
+    let tok_body = r#"{"access_token":"fresh-tok","refresh_token":"ref-2","expires_in":3600}"#;
+    let (base, source) = server(vec![
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{tok_body}",
+            tok_body.len()
+        ),
+        success("refreshed-ok"),
+    ])
+    .await;
+    let store = Arc::new(auth::InMemoryCredentialStore::default());
+    store
+        .save(
+            "oauth-conn",
+            &auth::StoredCredential::OAuthToken {
+                access_token: "stale-tok".into(),
+                refresh_token: Some("ref-1".into()),
+                expires_at_unix_ms: Some(1_000),
+                token_url: format!("{base}token"),
+                client_id: Some("op-client".into()),
+            },
+        )
+        .unwrap();
+    let cfg = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "oauth-conn",
+            "protocol": "compatible",
+            "loopback": true,
+            "use_credential_store": true,
+            "base_url": base,
+            "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 128}]
+        }],
+        "route": [{"connection": "oauth-conn", "model": "wire/model"}],
+        "retries_per_target": 0
+    }))
+    .unwrap();
+    let framework = ModelFramework::from_json_with_store(&cfg, store.clone()).unwrap();
+    let resp = framework.complete(request()).await.unwrap();
+    assert_eq!(resp.content, "refreshed-ok");
+    let updated = store.load("oauth-conn").unwrap().unwrap();
+    match updated {
+        auth::StoredCredential::OAuthToken { access_token, .. } => {
+            assert_eq!(access_token, "fresh-tok");
+        }
+        other => panic!("unexpected credential variant: {other:?}"),
+    }
+    let captured = source.await.unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[1]
+            .0
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fresh-tok")
+    );
+}
+
+#[tokio::test]
+async fn runtime_persistence_and_credential_store_drive_live_ipc_objective() {
+    use crate::{Runtime, RuntimePaths, client::IpcClient, ipc};
+    use auth::CredentialStore;
+    use tasselbot_protocol::{Request, Response as IpcResponse, RunStatus};
+    let (base, source) = server(vec![
+        success("{\"type\":\"interpret\",\"approach\":\"direct\"}"),
+        success("{\"type\":\"call\",\"call\":{\"tool\":\"demo.write_marker\",\"criterion\":0,\"message\":\"stored-cred\"}}"),
+        success("{\"type\":\"verify\",\"satisfied\":true}"),
+    ])
+    .await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(
+        Some(temp.path().join("data")),
+        Some(temp.path().join("run/s")),
+    )
+    .unwrap();
+    let store = Arc::new(auth::InMemoryCredentialStore::default());
+    store
+        .save(
+            "persisted-conn",
+            &auth::StoredCredential::ApiKey {
+                key: "sk-persisted-secret".into(),
+            },
+        )
+        .unwrap();
+
+    {
+        let rt = crate::Runtime::open_with_credential_store(paths.clone(), store.clone()).unwrap();
+        let conn = serde_json::from_value::<ConnectionConfig>(json!({
+            "id": "persisted-conn",
+            "protocol": "compatible",
+            "loopback": true,
+            "use_credential_store": true,
+            "base_url": base,
+            "models": [{"id": "wire/model", "context_tokens": 16384, "output_tokens": 512}]
+        }))
+        .unwrap();
+        let mut mgr = rt.model_registry().lock().unwrap();
+        mgr.add_connection(conn).unwrap();
+        mgr.set_role_routing(roles::RoleRoutingConfig {
+            main: Some(roles::RoleTarget {
+                connection: "persisted-conn".into(),
+                model: "wire/model".into(),
+                reasoning_effort: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    // Verify models.json was persisted on disk with no raw secret inside.
+    let models_json = std::fs::read_to_string(paths.data_dir.join("models.json")).unwrap();
+    assert!(!models_json.contains("sk-persisted-secret"));
+
+    // Reopen Runtime from persisted models.json and verify IPC execution uses CredentialStore.
+    let client = IpcClient::new(&paths);
+    let runtime = Arc::new(Runtime::open_with_credential_store(paths.clone(), store).unwrap());
+    let task = tokio::spawn(ipc::serve(runtime));
+    timeout(Duration::from_secs(3), async {
+        while client.request(Request::Health).await.is_err() {
+            sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+    let IpcResponse::ObjectiveCreated { run, .. } = client
+        .request(Request::CreateObjective {
+            agent_id: "fixture".into(),
+            request: "Write stored-cred marker".into(),
+            success_conditions: vec!["marker:stored-cred".into()],
+            background_authorized: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("missing objective");
+    };
+    let id = run.id;
+    client
+        .request(Request::StartRun { run_id: id.clone() })
+        .await
+        .unwrap();
+    client
+        .request(Request::GrantCapability {
+            run_id: id.clone(),
+            capability: "demo.artifact.write".into(),
+            resource_scope: format!("artifact:{id}"),
+            ttl_seconds: 60,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::EnableAgent {
+            run_id: id.clone(),
+            limits: Default::default(),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let IpcResponse::Run { run: Some(run) } = client
+                .request(Request::GetRun { run_id: id.clone() })
+                .await
+                .unwrap()
+            else {
+                panic!("missing run");
+            };
+            if run.status == RunStatus::Completed {
+                break;
+            }
+            assert_ne!(run.status, RunStatus::Blocked, "{:?}", run.error);
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let captured = source.await.unwrap();
+    assert_eq!(captured.len(), 3);
+    assert!(
+        captured[0]
+            .0
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-persisted-secret")
+    );
+    client.request(Request::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
 }

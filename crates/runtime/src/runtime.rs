@@ -2,6 +2,8 @@ use crate::domain::{
     DEMO_CAPABILITY, DEMO_TOOL_ID, LOCAL_OWNER_ID, demo_target, validate_objective,
 };
 use crate::error::{Result, RuntimeError};
+use crate::model_framework::{auth::CredentialStore, roles::ModelRegistryManager};
+use crate::model_provider::ModelProvider;
 use crate::paths::{RuntimeOwnership, RuntimePaths, ensure_private_dir, load_or_create_secret};
 use crate::policy::{
     ActionAuthorizationRequest, PermitClaims, PermitDraft, PermitSigner, PolicyBroker,
@@ -12,8 +14,8 @@ use crate::provider::{
 };
 use crate::store::{AuthorizationScope, NewDispatchIntent, NewObjective, PermitReplacement, Store};
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tasselbot_protocol::{
@@ -25,7 +27,9 @@ use uuid::Uuid;
 pub(crate) mod agent;
 
 pub struct Runtime {
-    model: Arc<dyn crate::model_provider::ModelProvider>,
+    model: Arc<dyn ModelProvider>,
+    active_model_override: RwLock<Option<Arc<dyn ModelProvider>>>,
+    model_registry: Mutex<ModelRegistryManager>,
     store: Arc<Store>,
     paths: RuntimePaths,
     _ownership: RuntimeOwnership,
@@ -40,6 +44,14 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(paths: RuntimePaths) -> Result<Self> {
+        let store = crate::model_framework::default_credential_store();
+        Self::open_with_credential_store(paths, store)
+    }
+
+    pub fn open_with_credential_store(
+        paths: RuntimePaths,
+        credential_store: Arc<dyn CredentialStore>,
+    ) -> Result<Self> {
         let ownership = paths.acquire_ownership()?;
         ensure_private_dir(&paths.artifacts_dir)?;
         let auth = load_or_create_secret(&paths.auth_token_path, 32)?;
@@ -50,8 +62,22 @@ impl Runtime {
             paths.artifacts_dir.clone(),
             signer.clone(),
         ));
+        let registry_path = paths.data_dir.join("models.json");
+        let registry = ModelRegistryManager::open(&registry_path, credential_store)
+            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+        let active_override = if registry.has_active_route() {
+            Some(Arc::new(
+                registry
+                    .build_framework()
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
+            ) as Arc<dyn ModelProvider>)
+        } else {
+            None
+        };
         Ok(Self {
             model: Arc::new(agent::ScriptedModel),
+            active_model_override: RwLock::new(active_override),
+            model_registry: Mutex::new(registry),
             store: store.clone(),
             paths,
             _ownership: ownership,
@@ -82,9 +108,42 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn with_model(mut self, model: Arc<dyn crate::model_provider::ModelProvider>) -> Self {
+    pub fn with_model(mut self, model: Arc<dyn ModelProvider>) -> Self {
         self.model = model;
+        if let Ok(mut guard) = self.active_model_override.write() {
+            *guard = None;
+        }
         self
+    }
+
+    pub fn model_registry(&self) -> &Mutex<ModelRegistryManager> {
+        &self.model_registry
+    }
+
+    pub fn reload_model_framework(
+        &self,
+    ) -> std::result::Result<(), crate::model_provider::ModelProviderError> {
+        let registry = self.model_registry.lock().map_err(|_| {
+            crate::model_provider::ModelProviderError::Unavailable("registry lock poisoned".into())
+        })?;
+        let next = if registry.has_active_route() {
+            Some(Arc::new(registry.build_framework()?) as Arc<dyn ModelProvider>)
+        } else {
+            None
+        };
+        let mut guard = self.active_model_override.write().map_err(|_| {
+            crate::model_provider::ModelProviderError::Unavailable("model lock poisoned".into())
+        })?;
+        *guard = next;
+        Ok(())
+    }
+
+    pub(crate) fn current_model(&self) -> Arc<dyn ModelProvider> {
+        self.active_model_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.model.clone())
     }
 
     pub fn instance_id(&self) -> &str {

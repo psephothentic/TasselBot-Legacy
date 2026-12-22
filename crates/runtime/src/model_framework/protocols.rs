@@ -1,12 +1,9 @@
 //! Protocol-specific request builders and stream decoders for non-Chat-Completions families.
 
-use super::{
-    Error, ModelCard, Protocol, bad_response,
-    wire::{self, Reply},
-};
+use super::{Error, ModelCard, Protocol, bad_response, wire::Reply};
 use crate::model_provider::{
     ModelFinishReason as Finish, ModelMessage, ModelResponse, ModelRole, ModelStreamEvent,
-    ModelToolCall, ToolDefinition,
+    ToolDefinition,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -472,109 +469,20 @@ pub fn encode_eventstream_frame(event_type: &str, payload: &Value) -> Vec<u8> {
     out
 }
 
-/// Execute a bounded local CLI model invocation (e.g. Claude Code CLI `--output-format stream-json`).
+/// Local agent CLI execution is disabled until it can satisfy runtime isolation,
+/// authorization, output limits, deadline, cancellation, and policy-broker contracts.
 pub(super) async fn run_local_cli(
-    binary: &str,
-    model_id: &str,
-    connection_id: &str,
-    request_id: &str,
-    messages: &[ModelMessage],
-    schema: Option<&Value>,
-    tools: &[ToolDefinition],
+    _binary: &str,
+    _model_id: &str,
+    _connection_id: &str,
+    _request_id: &str,
+    _messages: &[ModelMessage],
+    _schema: Option<&Value>,
+    _tools: &[ToolDefinition],
 ) -> Result<ModelResponse, Error> {
-    if !tools.is_empty() {
-        return Err(Error::InvalidRequest(
-            "local CLI provider does not accept external tool schemas".into(),
-        ));
-    }
-    let mut prompt = String::new();
-    for msg in messages {
-        let label = match msg.role {
-            ModelRole::System => "System",
-            ModelRole::User => "User",
-            ModelRole::Assistant => "Assistant",
-            ModelRole::Tool => "Tool",
-        };
-        prompt.push_str(label);
-        prompt.push_str(": ");
-        prompt.push_str(&msg.content);
-        prompt.push_str("\n\n");
-    }
-    if let Some(schema) = schema {
-        prompt.push_str("Return exactly one JSON value matching this JSON Schema:\n");
-        prompt.push_str(&schema.to_string());
-    }
-    let binary = binary.to_owned();
-    let model_owned = model_id.to_owned();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&binary)
-            .args([
-                "-p",
-                &prompt,
-                "--model",
-                &model_owned,
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ])
-            .output()
-    })
-    .await
-    .map_err(|_| Error::Unavailable("local CLI task failed".into()))?
-    .map_err(|_| Error::Unavailable("local CLI binary failed to start".into()))?;
-    if !output.status.success() {
-        return Err(Error::Unavailable("local CLI exited with error".into()));
-    }
-    let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|_| bad_response("local CLI emitted invalid UTF-8"))?;
-    let mut content = String::new();
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if val["type"] == "assistant"
-            && let Some(parts) = val["message"]["content"].as_array()
-        {
-            for part in parts {
-                if let Some(text) = part["text"].as_str() {
-                    content.push_str(text);
-                }
-            }
-        }
-        if val["type"] == "result" {
-            if let Some(res) = val["result"].as_str()
-                && content.is_empty()
-            {
-                content = res.to_owned();
-            }
-            input_tokens = val["usage"]["input_tokens"].as_u64();
-            output_tokens = val["usage"]["output_tokens"].as_u64();
-        }
-    }
-    let usage = wire::counts(input_tokens, output_tokens);
-    if let Some(schema_val) = schema {
-        let valid = wire::validator(schema_val)?
-            .is_valid(&serde_json::from_str::<Value>(&content).unwrap_or(Value::Null));
-        if !valid {
-            return Err(Error::InvalidStructuredOutput { usage });
-        }
-    }
-    Ok(ModelResponse {
-        request_id: request_id.to_owned(),
-        provider_id: "rust-model-framework".into(),
-        model_id: model_id.to_owned(),
-        provider_request_id: None,
-        content,
-        tool_calls: Vec::<ModelToolCall>::new(),
-        metadata: Some(crate::model_provider::ModelMetadata {
-            connection_id: connection_id.to_owned(),
-            estimated_cost_usd_micros: None,
-        }),
-        finish_reason: Finish::Completed,
-        usage,
-    })
+    Err(Error::InvalidRequest(
+        "local CLI agent execution is disabled until it satisfies runtime isolation, cancellation, and policy-broker contracts".into(),
+    ))
 }
 
 pub(super) fn route_suffix(protocol: Protocol, model_id: &str) -> String {
