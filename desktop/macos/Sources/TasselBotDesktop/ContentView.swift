@@ -14,7 +14,10 @@ struct ContentView: View {
     @ViewState private var destination: WorkspaceDestination?
     @ViewState private var teammates: [Teammate] = []
     @ViewState private var editing = false
-    @ViewState private var connected = false
+    @ViewState private var sync = WorkspaceSync()
+    @ViewState private var refreshRequest = UUID()
+    @ViewState private var explicitRefreshPending = false
+    private var connected: Bool { sync.runtimeID != nil }
     @ViewState private var checking = true
     @ViewState private var problem: String?
 
@@ -63,7 +66,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        Task { await refresh() }
+                        Task { await refresh(explicit: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -78,7 +81,7 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let problem {
-                    IssueBanner(message: problem) { Task { await refresh() } }
+                    IssueBanner(message: problem) { Task { await refresh(explicit: true) } }
                 }
                 switch destination {
                 case .activity:
@@ -87,7 +90,7 @@ struct ContentView: View {
                     ProviderSettingsView()
                 case let .teammate(id):
                     if let teammate = teammates.first(where: { $0.id == id }) {
-                        TeammateWorkspace(teammate: teammate, refresh: refresh)
+                        TeammateWorkspace(teammate: teammate, sync: sync) { await refresh(explicit: true) }
                             .id(id)
                     }
                 case nil:
@@ -138,25 +141,36 @@ struct ContentView: View {
     }
 
     @MainActor
-    private func refresh() async {
+    private func refresh(explicit: Bool = false) async {
+        let request = UUID()
+        if explicit { explicitRefreshPending = true }
+        refreshRequest = request
         do {
+            let health: RuntimeHealth = try await RuntimeClient.call("health")
             var list: [Teammate] = []
             var after: String?
             repeat {
                 let fields: [String: Any] = ["after": after.map { $0 as Any } ?? NSNull()]
                 let page: TeammatesPayload = try await RuntimeClient.call("list_teammates", fields)
+                guard !Task.isCancelled, refreshRequest == request else { return }
                 list.append(contentsOf: page.teammates)
                 after = page.teammates.count == 12 ? page.teammates.last?.id : nil
-            } while after != nil && !Task.isCancelled
+            } while after != nil
             teammates = list.sorted { $0.profile.name.localizedStandardCompare($1.profile.name) == .orderedAscending }
-            connected = true
+            if case let .teammate(id) = destination, !list.contains(where: { $0.id == id }) {
+                destination = nil
+            }
+            sync.connected(to: health.runtimeInstanceId, explicit: explicitRefreshPending)
+            explicitRefreshPending = false
             problem = nil
         } catch {
-            connected = false
+            guard !Task.isCancelled, refreshRequest == request else { return }
+            sync.disconnected()
             problem = error.localizedDescription
         }
         checking = false
     }
+
 }
 
 struct EmptyPane: View {

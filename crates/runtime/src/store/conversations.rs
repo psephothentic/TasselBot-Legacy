@@ -277,8 +277,17 @@ impl Store {
         conversation: &str,
         before: Option<u64>,
     ) -> Result<(Vec<MessageRecord>, bool)> {
+        let (_, messages, has_older) = self.conversation_page(conversation, before)?;
+        Ok((messages, has_older))
+    }
+
+    pub(crate) fn conversation_page(
+        &self,
+        conversation_id: &str,
+        before: Option<u64>,
+    ) -> Result<(ConversationRecord, Vec<MessageRecord>, bool)> {
         let db = self.lock()?;
-        conversation_on(&db, conversation)?;
+        let conversation = conversation_on(&db, conversation_id)?;
         let mut query = db.prepare(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM conversation_messages
              WHERE conversation_id = ?1 AND position < ?2 ORDER BY position DESC LIMIT ?3"
@@ -287,19 +296,19 @@ impl Store {
         let mut bytes = 0;
         let mut records = Vec::new();
         for row in query.query_map(
-            params![conversation, before as i64, (PAGE_ROWS + 1) as i64],
+            params![conversation_id, before as i64, (PAGE_ROWS + 1) as i64],
             read_message,
         )? {
             let message = row?;
             bytes += serde_json::to_vec(&message)?.len();
             if bytes > 800 * 1024 || records.len() == PAGE_ROWS {
                 records.reverse();
-                return Ok((records, true));
+                return Ok((conversation, records, true));
             }
             records.push(message);
         }
         records.reverse();
-        Ok((records, false))
+        Ok((conversation, records, false))
     }
 
     pub(crate) fn message(&self, id: &str) -> Result<MessageRecord> {

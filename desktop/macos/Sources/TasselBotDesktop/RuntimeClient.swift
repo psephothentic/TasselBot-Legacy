@@ -7,7 +7,7 @@ enum RuntimeClientError: LocalizedError {
     case timeout
     case systemCall(String, Int32)
     case malformedResponse
-    case runtime(String)
+    case runtime(String, code: String?)
 
     var errorDescription: String? {
         switch self {
@@ -16,7 +16,7 @@ enum RuntimeClientError: LocalizedError {
         case .timeout: return "The runtime request timed out. Check the run activity before retrying an action."
         case let .systemCall(name, code): return "Runtime connection failed at \(name): \(String(cString: strerror(code)))."
         case .malformedResponse: return "The runtime returned a malformed protocol response."
-        case let .runtime(message): return message
+        case let .runtime(message, _): return message
         }
     }
 }
@@ -192,7 +192,7 @@ struct RuntimeClient {
         }
         if let error = envelope["error"] as? [String: Any],
            let message = error["message"] as? String {
-            throw RuntimeClientError.runtime(message)
+            throw RuntimeClientError.runtime(message, code: error["code"] as? String)
         }
         guard let response = envelope["response"] as? [String: Any] else {
             throw RuntimeClientError.malformedResponse

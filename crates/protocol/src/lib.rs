@@ -132,6 +132,10 @@ pub enum Request {
     ArchiveConversation {
         conversation_id: String,
     },
+    ReadConversation {
+        conversation_id: String,
+        before_position: Option<u64>,
+    },
     ListMessages {
         conversation_id: String,
         before_position: Option<u64>,
@@ -323,6 +327,12 @@ pub enum Response {
     },
     Conversation {
         conversation: ConversationRecord,
+    },
+    ConversationPage {
+        runtime_instance_id: String,
+        conversation: ConversationRecord,
+        messages: Vec<MessageRecord>,
+        has_older: bool,
     },
     Messages {
         messages: Vec<MessageRecord>,

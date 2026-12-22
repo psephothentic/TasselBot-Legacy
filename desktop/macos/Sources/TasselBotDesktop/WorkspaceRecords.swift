@@ -26,7 +26,7 @@ struct Teammate: Decodable, Identifiable {
     }
 }
 
-struct Conversation: Decodable, Identifiable {
+struct Conversation: Decodable, Identifiable, Equatable {
     let id: String
     let teammateId: String
     let title: String
@@ -50,6 +50,7 @@ struct ChatMessage: Decodable, Identifiable, Equatable {
 
     let id: String
     let position: UInt64
+    let conversationId: String
     let role: String
     let parts: [Part]
     let status: String
@@ -67,7 +68,13 @@ struct TeammatesPayload: Decodable { let teammates: [Teammate] }
 struct TeammatePayload: Decodable { let teammate: Teammate }
 struct ConversationsPayload: Decodable { let conversations: [Conversation] }
 struct ConversationPayload: Decodable { let conversation: Conversation }
-struct MessagesPayload: Decodable { let messages: [ChatMessage]; let hasOlder: Bool }
+struct ConversationPage: Decodable {
+    let runtimeInstanceId: String
+    let conversation: Conversation
+    let messages: [ChatMessage]
+    let hasOlder: Bool
+}
+struct RuntimeHealth: Decodable { let runtimeInstanceId: String }
 struct MessagePayload: Decodable { let message: ChatMessage }
 
 enum WorkspaceDestination: Hashable {

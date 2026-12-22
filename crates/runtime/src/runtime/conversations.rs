@@ -146,6 +146,21 @@ impl Runtime {
                     conversation: self.store.update_conversation(conversation_id, None)?,
                 })
             }
+            Request::ReadConversation {
+                conversation_id,
+                before_position,
+            } => {
+                validate_id(conversation_id)?;
+                let (conversation, messages, has_older) = self
+                    .store
+                    .conversation_page(conversation_id, *before_position)?;
+                Ok(Response::ConversationPage {
+                    runtime_instance_id: self.instance_id().to_string(),
+                    conversation,
+                    messages,
+                    has_older,
+                })
+            }
             Request::ListMessages {
                 conversation_id,
                 before_position,

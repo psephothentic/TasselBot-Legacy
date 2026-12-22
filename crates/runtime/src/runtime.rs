@@ -710,6 +710,7 @@ impl Runtime {
             | Request::CreateConversation { .. }
             | Request::RenameConversation { .. }
             | Request::ArchiveConversation { .. }
+            | Request::ReadConversation { .. }
             | Request::ListMessages { .. }
             | Request::SendMessage { .. }
             | Request::RepeatMessage { .. }

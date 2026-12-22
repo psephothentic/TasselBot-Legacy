@@ -2,15 +2,18 @@ import SwiftUI
 
 struct TeammateWorkspace: View {
     let teammate: Teammate
+    let sync: WorkspaceSync
     let refresh: () async -> Void
-    @ViewState private var conversations: [Conversation] = []
+    @ViewState private var directory = ConversationDirectory()
+    @ViewState private var selectedOutsidePage: Conversation?
+    @ViewState private var loadingMore = false
     @ViewState private var selected: String?
     @ViewState private var editing = false
     @ViewState private var renaming = false
+    @ViewState private var renameTarget: Conversation?
     @ViewState private var title = ""
     @ViewState private var error: String?
     @ViewState private var busy = false
-    @ViewState private var hasMore = false
 
     var body: some View {
         HSplitView {
@@ -26,21 +29,23 @@ struct TeammateWorkspace: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel("New conversation")
                     .keyboardShortcut("n", modifiers: .command)
-                    .disabled(teammate.archived || busy)
+                    .disabled(teammate.archived || busy || !directoryAvailable)
                 }
                 .padding(12)
                 List(selection: $selected) {
-                    ForEach(conversations) { conversation in
-                        Label(conversation.title, systemImage: conversation.archived ? "archivebox" : "bubble")
-                            .lineLimit(2)
-                            .tag(conversation.id)
+                    if let selectedOutsidePage, selectedOutsidePage.id == selected,
+                       !directory.rows.contains(where: { $0.id == selectedOutsidePage.id }) {
+                        conversationRow(selectedOutsidePage)
                     }
-                    if hasMore {
-                        Button("Load More") { Task { await load(more: true) } }
-                            .buttonStyle(.borderless)
-                    }
+                    ForEach(directory.rows) { conversationRow($0) }
                 }
                 .listStyle(.sidebar)
+                if directory.cursor != nil {
+                    Button("Load More Conversations") { Task { await loadMore() } }
+                        .buttonStyle(.borderless)
+                        .disabled(loadingMore || !directoryAvailable)
+                        .padding(8)
+                }
             }
             .frame(minWidth: 155, idealWidth: 185, maxWidth: 215)
 
@@ -65,30 +70,21 @@ struct TeammateWorkspace: View {
                     .help("Teammate settings")
                     .accessibilityLabel("Teammate settings")
                     .disabled(teammate.archived)
-                    if let conversation = current, !conversation.archived, !teammate.archived {
-                        Menu {
-                            Button("Rename Conversation") {
-                                title = conversation.title
-                                renaming = true
-                            }
-                            Button("Archive Conversation") {
-                                Task { await update(conversation, type: "archive_conversation") }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .accessibilityLabel("Conversation actions")
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    }
+
                 }
                 .padding(.horizontal, DesktopLayout.inset)
                 .padding(.vertical, 12)
                 Divider()
-                if let error { IssueBanner(message: error) { Task { await load() } } }
+                if let error { IssueBanner(message: error) { Task { await load(preservePages: false) } } }
                 if let conversation = current {
-                    ConversationView(conversation: conversation, teammate: teammate)
-                        .id(conversation.id)
+                    ConversationView(conversation: conversation, teammate: teammate, sync: sync) { record in
+                        title = record.title
+                        renameTarget = record
+                        renaming = true
+                    } archive: { record in
+                        Task { await update(record, type: "archive_conversation") }
+                    }
+                    .id(conversation.id)
                 } else {
                     EmptyPane(title: "Start a conversation", icon: "bubble",
                               detail: teammate.archived ? "Archived conversations appear in the list." : "Use New Conversation to send your first message.")
@@ -106,45 +102,102 @@ struct TeammateWorkspace: View {
             TextField("Conversation name", text: $title)
             Button("Cancel", role: .cancel) {}
             Button("Save") {
-                guard let current else { return }
+                guard let renameTarget, renameTarget.id == selected else { return }
                 let name = title
-                Task { await update(current, type: "rename_conversation", title: name) }
+                Task { await update(renameTarget, type: "rename_conversation", title: name) }
             }
         }
-        .task { await load() }
+        .task(id: sync) {
+            if sync.runtimeID != nil && (!loadingMore || !directoryAvailable) {
+                await load(preservePages: true)
+            }
+        }
     }
 
-    private var current: Conversation? { conversations.first { $0.id == selected } }
+    private var directoryAvailable: Bool {
+        sync.runtimeID != nil && directory.authority == sync.authority
+    }
+
+    private var current: Conversation? {
+        directory.rows.first { $0.id == selected }
+            ?? selectedOutsidePage.flatMap { $0.id == selected ? $0 : nil }
+    }
+
+    private func conversationRow(_ conversation: Conversation) -> some View {
+        Label(conversation.title, systemImage: conversation.archived ? "archivebox" : "bubble")
+            .lineLimit(2)
+            .accessibilityValue(conversation.archived ? "Archived" : "")
+            .tag(conversation.id)
+    }
 
     @MainActor
-    private func load(more: Bool = false) async {
+    private func load(preservePages: Bool, selecting preferred: String? = nil) async {
+        guard sync.runtimeID != nil else { return }
+        let request = directory.beginRefresh()
+        let originalSelection = selected
+        let wanted = preferred ?? originalSelection
         do {
-            var fields: [String: Any] = ["teammate_id": teammate.id]
-            if more, let last = conversations.last {
-                fields["before"] = ["id": last.id, "updated_at": last.updatedAt]
+            let page: ConversationsPayload = try await RuntimeClient.call("list_conversations", ["teammate_id": teammate.id])
+            guard directory.request == request, !Task.isCancelled else { return }
+            var outside: Conversation?
+            if let wanted, !page.conversations.contains(where: { $0.id == wanted }) {
+                do {
+                    let record: ConversationPayload = try await RuntimeClient.call("get_conversation", ["conversation_id": wanted])
+                    if record.conversation.teammateId == teammate.id { outside = record.conversation }
+                } catch let failure as RuntimeClientError {
+                    guard case .runtime(_, code: "not_found") = failure else { throw failure }
+                }
             }
-            let response: ConversationsPayload = try await RuntimeClient.call("list_conversations", fields)
-            let new = response.conversations
-            conversations = more ? conversations + new.filter { item in !conversations.contains { $0.id == item.id } } : new
-            hasMore = new.count == 50
-            if selected == nil { selected = conversations.first?.id }
+            guard !Task.isCancelled, directory.replace(
+                page.conversations, authority: sync.authority, request: request, preservePages: preservePages
+            ) else { return }
+            if selected == originalSelection {
+                selectedOutsidePage = outside
+                let found = page.conversations.contains { $0.id == wanted } || outside != nil
+                selected = found ? wanted : page.conversations.first?.id
+            } else if current == nil, let selected {
+                // A click from an older page overlapped replacement. Resolve
+                // the new selection instead of falling back to the old one.
+                await load(preservePages: true, selecting: selected)
+                return
+            }
             error = nil
         } catch {
+            guard !Task.isCancelled, directory.request == request else { return }
+            directory.invalidate()
+            self.error = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func loadMore() async {
+        guard directoryAvailable, !loadingMore, let cursor = directory.cursor else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        let request = directory.request
+        do {
+            let page: ConversationsPayload = try await RuntimeClient.call("list_conversations", [
+                "teammate_id": teammate.id, "before": ["id": cursor.id, "updated_at": cursor.updatedAt],
+            ])
+            guard !Task.isCancelled, directory.append(page.conversations, after: cursor, request: request) else { return }
+            error = nil
+        } catch {
+            guard !Task.isCancelled, directory.request == request else { return }
             self.error = error.localizedDescription
         }
     }
 
     @MainActor
     private func create() async {
+        guard directoryAvailable, !busy, !teammate.archived else { return }
         busy = true
         defer { busy = false }
+        let originalSelection = selected
         do {
             let response: ConversationPayload = try await RuntimeClient.call("create_conversation", [
                 "teammate_id": teammate.id, "title": "New Conversation",
             ])
-            conversations.insert(response.conversation, at: 0)
-            selected = response.conversation.id
-            error = nil
+            await load(preservePages: false, selecting: selected == originalSelection ? response.conversation.id : selected)
         } catch {
             self.error = error.localizedDescription
         }
@@ -152,18 +205,21 @@ struct TeammateWorkspace: View {
 
     @MainActor
     private func update(_ conversation: Conversation, type: String, title: String? = nil) async {
+        guard directoryAvailable, !busy, !teammate.archived else { return }
+        busy = true
+        defer { busy = false }
         do {
             var fields = ["conversation_id": conversation.id]
             fields["title"] = title
-            let response: ConversationPayload = try await RuntimeClient.call(type, fields)
-            if let index = conversations.firstIndex(where: { $0.id == conversation.id }) {
-                conversations[index] = response.conversation
-            }
-            error = nil
+            let _: ConversationPayload = try await RuntimeClient.call(type, fields)
+            await load(preservePages: false)
         } catch {
-            self.error = error.localizedDescription
+            let problem = error.localizedDescription
+            await load(preservePages: false)
+            self.error = problem
         }
     }
+
 }
 
 private struct TranscriptBottom: PreferenceKey {
@@ -174,38 +230,54 @@ private struct TranscriptBottom: PreferenceKey {
 struct ConversationView: View {
     let conversation: Conversation
     let teammate: Teammate
+    let sync: WorkspaceSync
+    let rename: (Conversation) -> Void
+    let archive: (Conversation) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewFocus private var composerFocused: Bool
-    @ViewState private var messages: [ChatMessage] = []
+    @ViewState private var window = TranscriptWindow()
+    @ViewState private var refreshInFlight: UUID?
+    @ViewState private var loadingOlder = false
     @ViewState private var draft = ""
     @ViewState private var pendingSend: (id: String, text: String)?
     @ViewState private var pendingRepeat: (id: String, message: String)?
     @ViewState private var error: String?
-    @ViewState private var loading = true
     @ViewState private var busy = false
-    @ViewState private var hasOlder = false
     @ViewState private var pinnedToBottom = true
+    @ViewState private var historyRestore: HistoryRestore?
     @ViewState private var scrollRequest = 0
-    @ViewState private var watching = true
     @ViewState private var objective = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(conversation.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text((window.conversation ?? conversation).title)
+                    .font(.subheadline.weight(.medium)).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                if teammate.profile.markerEnabled && !readOnly {
+                if teammate.profile.markerEnabled && canMutate {
                     Button("New Marker Objective", systemImage: "flag") { objective = true }
                         .controlSize(.small)
+                }
+                if canMutate, let record = window.conversation {
+                    Menu {
+                        Button("Rename Conversation") { rename(record) }
+                        Button("Archive Conversation") { archive(record) }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Conversation actions")
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, DesktopLayout.inset)
             .padding(.vertical, 8)
             Divider()
             if let error {
-                IssueBanner(message: error) { Task { await load() } }
+                IssueBanner(message: error) { Task { await load(preserveOlder: false) } }
             }
-            if loading && messages.isEmpty {
+            if refreshInFlight != nil && messages.isEmpty {
                 ProgressView("Loading conversation").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if messages.isEmpty {
                 EmptyPane(title: "No messages yet", icon: "text.bubble",
@@ -222,40 +294,61 @@ struct ConversationView: View {
                 composer
             }
         }
-        .task { await load() }
-        .task(id: watchID) {
-            if let active, watching { await watch(active) }
+        .task(id: sync) {
+            if sync.runtimeID == nil {
+                window.invalidate()
+            } else if !window.isCurrent(sync) || (active == nil && !loadingOlder && !busy) {
+                await load(preserveOlder: true)
+            }
+        }
+        .task(id: watchKey) {
+            if let active, let watchKey { await watch(active, request: watchKey.request) }
         }
         .sheet(isPresented: $objective) {
             MarkerObjectiveEditor(conversation: conversation)
         }
     }
 
-    private var readOnly: Bool { conversation.archived || teammate.archived }
-    private var active: ChatMessage? { messages.last(where: \.streaming) }
-    private var watchID: String? { watching ? active?.id : nil }
+    private struct WatchKey: Equatable {
+        let id: String
+        let request: UUID
+    }
+
+    private var messages: [ChatMessage] { window.messages }
+    private var readOnly: Bool { (window.conversation ?? conversation).archived || teammate.archived }
+    private var canMutate: Bool { window.isCurrent(sync) && !readOnly }
+    private var active: ChatMessage? { window.active }
+    private var watchKey: WatchKey? {
+        guard canMutate, refreshInFlight == nil, let active else { return nil }
+        return WatchKey(id: active.id, request: window.request)
+    }
+
+    private struct HistoryRestore: Equatable {
+        let messageID: String
+        let request: UUID
+    }
 
     private var transcript: some View {
         GeometryReader { size in
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
-                        if hasOlder {
+                        if window.hasOlder {
                             Button("Load Earlier Messages") {
-                                let anchor = messages.first?.id
                                 Task {
-                                    await load(older: true)
-                                    if let anchor { reader.scrollTo(anchor, anchor: .top) }
+                                    if let anchor = await loadOlder() {
+                                        historyRestore = HistoryRestore(messageID: anchor, request: window.request)
+                                    }
                                 }
                             }
-                            .disabled(loading)
+                            .disabled(loadingOlder || refreshInFlight != nil || !window.isCurrent(sync))
                             .frame(maxWidth: .infinity)
                         }
                         ForEach(messages) { message in
                             MessageRow(message: message, name: teammate.profile.name)
                                 .id(message.id)
                             if message.id == messages.last?.id, !message.streaming,
-                               message.role == "assistant", !readOnly {
+                               message.role == "assistant", canMutate {
                                 Button(message.status == "completed" ? "Regenerate" : "Retry",
                                        systemImage: "arrow.counterclockwise") {
                                     Task { await repeatReply(message) }
@@ -279,7 +372,7 @@ struct ConversationView: View {
                 .coordinateSpace(name: "transcript")
                 .onAppear { reader.scrollTo("transcript-end", anchor: .bottom) }
                 .onPreferenceChange(TranscriptBottom.self) { bottom in
-                    if bottom != 0 { pinnedToBottom = bottom <= size.size.height + 90 }
+                    pinnedToBottom = bottom != 0 && bottom <= size.size.height + 90
                 }
                 .onChange(of: messages.last) { _ in
                     if pinnedToBottom { reader.scrollTo("transcript-end", anchor: .bottom) }
@@ -287,9 +380,25 @@ struct ConversationView: View {
                 .onChange(of: scrollRequest) { _ in
                     reader.scrollTo("transcript-end", anchor: .bottom)
                 }
+                .onChange(of: historyRestore?.messageID) { _ in
+                    guard let restore = historyRestore else { return }
+                    Task { @MainActor in
+                        // Let LazyVStack insert the prepended rows before
+                        // asking ScrollViewReader to resolve the old anchor.
+                        await Task.yield()
+                        guard historyRestore == restore else { return }
+                        guard window.request == restore.request, window.isCurrent(sync) else {
+                            historyRestore = nil
+                            return
+                        }
+                        reader.scrollTo(restore.messageID, anchor: .top)
+                        historyRestore = nil
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if !pinnedToBottom {
                         Button {
+                            NativeVerification.scrollToLatest(reducedMotion: reduceMotion)
                             if reduceMotion {
                                 reader.scrollTo("transcript-end", anchor: .bottom)
                             } else {
@@ -319,11 +428,12 @@ struct ConversationView: View {
             if let active {
                 Button("Stop", systemImage: "stop.fill") { Task { await stop(active) } }
                     .keyboardShortcut(".", modifiers: .command)
+                    .disabled(!canMutate || busy)
             } else {
                 Button("Send", systemImage: "arrow.up") { Task { await send() } }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canMutate || busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(DesktopLayout.gap)
@@ -332,38 +442,61 @@ struct ConversationView: View {
     }
 
     @MainActor
-    private func load(older: Bool = false) async {
-        loading = true
-        defer { loading = false }
+    private func load(preserveOlder: Bool) async {
+        guard sync.runtimeID != nil else { return }
+        let request = window.beginRefresh()
+        refreshInFlight = request
+        defer { if refreshInFlight == request { refreshInFlight = nil } }
         do {
-            var fields: [String: Any] = ["conversation_id": conversation.id]
-            if older, let first = messages.first { fields["before_position"] = first.position }
-            let response: MessagesPayload = try await RuntimeClient.call("list_messages", fields)
-            if older {
-                messages = response.messages + messages
-                hasOlder = response.hasOlder
+            let response: ConversationPage = try await RuntimeClient.call("read_conversation", [
+                "conversation_id": conversation.id,
+            ])
+            guard !Task.isCancelled, window.request == request else { return }
+            if window.replace(response, conversationID: conversation.id, sync: sync,
+                              request: request, preserveOlder: preserveOlder) {
+                error = nil
             } else {
-                var transcript = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
-                for message in response.messages where (transcript[message.id]?.revision ?? 0) <= message.revision {
-                    transcript[message.id] = message
-                }
-                if messages.isEmpty { hasOlder = response.hasOlder }
-                messages = transcript.values.sorted { $0.position < $1.position }
+                window.invalidate()
+                error = "The runtime restarted. Reconnecting to the conversation…"
             }
-            watching = true
-            error = nil
         } catch {
+            guard !Task.isCancelled, window.request == request else { return }
+            window.invalidate()
             self.error = error.localizedDescription
         }
     }
 
     @MainActor
+    private func loadOlder() async -> String? {
+        guard !loadingOlder, refreshInFlight == nil, window.isCurrent(sync),
+              let anchor = messages.first else { return nil }
+        loadingOlder = true
+        defer { loadingOlder = false }
+        let request = window.request
+        do {
+            let response: ConversationPage = try await RuntimeClient.call("read_conversation", [
+                "conversation_id": conversation.id, "before_position": anchor.position,
+            ])
+            guard !Task.isCancelled, window.request == request else { return nil }
+            if window.prepend(response, before: anchor.position, request: request) {
+                error = nil
+                return anchor.id
+            }
+            await load(preserveOlder: false)
+        } catch {
+            guard !Task.isCancelled, window.request == request else { return nil }
+            self.error = error.localizedDescription
+        }
+        return nil
+    }
+
+    @MainActor
     private func send() async {
-        guard !busy, active == nil, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard canMutate, !busy, active == nil, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         busy = true
         defer { busy = false }
         let text = draft
-        let id = pendingSend?.text == text ? pendingSend!.id : UUID().uuidString.lowercased()
+        let id = pendingSend.flatMap { $0.text == text ? $0.id : nil } ?? UUID().uuidString.lowercased()
         pendingSend = (id, text)
         do {
             let _: MessagePayload = try await RuntimeClient.call("send_message", [
@@ -372,70 +505,86 @@ struct ConversationView: View {
             if draft == text { draft = "" }
             pendingSend = nil
             pinnedToBottom = true
-            await load()
+            await load(preserveOlder: true)
             scrollRequest += 1
             composerFocused = true
         } catch {
-            self.error = error.localizedDescription
+            let problem = error.localizedDescription
+            await load(preserveOlder: false)
+            self.error = problem
         }
     }
 
     @MainActor
     private func repeatReply(_ message: ChatMessage) async {
-        guard !busy else { return }
+        guard canMutate, !busy, active == nil else { return }
         busy = true
         defer { busy = false }
-        let id = pendingRepeat?.message == message.id ? pendingRepeat!.id : UUID().uuidString.lowercased()
+        let id = pendingRepeat.flatMap { $0.message == message.id ? $0.id : nil } ?? UUID().uuidString.lowercased()
         pendingRepeat = (id, message.id)
         do {
-            let response: MessagePayload = try await RuntimeClient.call("repeat_message", [
+            let _: MessagePayload = try await RuntimeClient.call("repeat_message", [
                 "message_id": message.id, "attempt_id": id,
                 "mode": message.status == "completed" ? "regenerate" : "retry",
             ])
             pendingRepeat = nil
-            merge(response.message)
-            error = nil
+            await load(preserveOlder: true)
+            scrollRequest += 1
         } catch {
-            self.error = error.localizedDescription
+            let problem = error.localizedDescription
+            await load(preserveOlder: false)
+            self.error = problem
         }
     }
 
     @MainActor
     private func stop(_ message: ChatMessage) async {
+        guard canMutate, !busy else { return }
+        busy = true
+        defer { busy = false }
+        let request = window.request
         do {
             let result: MessagePayload = try await RuntimeClient.call("stop_message", ["message_id": message.id])
-            merge(result.message)
-        } catch { self.error = error.localizedDescription }
+            observe(result.message, request: request)
+            await load(preserveOlder: true)
+        } catch {
+            let problem = error.localizedDescription
+            await load(preserveOlder: false)
+            self.error = problem
+        }
     }
 
     @MainActor
-    private func watch(_ message: ChatMessage) async {
+    private func watch(_ message: ChatMessage, request: UUID) async {
         var latest = message
-        while latest.streaming && !Task.isCancelled {
+        while latest.streaming && !Task.isCancelled && window.request == request {
             do {
                 let response: MessagePayload = try await RuntimeClient.call("watch_message", [
                     "message_id": latest.id, "after_revision": latest.revision,
                 ])
-                if Task.isCancelled { return }
-                latest = response.message
-                merge(latest)
-            } catch {
-                if !Task.isCancelled {
-                    self.error = error.localizedDescription
-                    watching = false
+                guard !Task.isCancelled, window.request == request, window.active?.id == latest.id else { return }
+                guard response.message.id == latest.id, response.message.conversationId == conversation.id else {
+                    window.invalidate()
+                    self.error = RuntimeClientError.malformedResponse.localizedDescription
+                    return
                 }
+                latest = response.message
+                observe(latest, request: request)
+            } catch {
+                guard !Task.isCancelled, window.request == request else { return }
+                window.invalidate()
+                self.error = error.localizedDescription
                 return
             }
         }
     }
 
-    private func merge(_ message: ChatMessage) {
-        if let index = messages.firstIndex(where: { $0.id == message.id }) {
-            if messages[index].revision < message.revision { messages[index] = message }
-        } else {
-            messages.append(message)
+    private func observe(_ message: ChatMessage, request: UUID) {
+        if window.updateActive(message, request: request), !message.streaming {
+            NativeVerification.announceReply(status: message.status)
         }
     }
+
 }
 
 private struct MessageRow: View {
@@ -463,7 +612,7 @@ private struct MessageRow: View {
                 Text(verbatim: message.text).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                MarkdownReply(source: message.text)
+                MarkdownReply(source: message.text).equatable()
             }
             if let error = message.error {
                 Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -482,48 +631,5 @@ private struct MessageRow: View {
                 RoundedRectangle(cornerRadius: DesktopLayout.corner).fill(.quaternary.opacity(0.55))
             }
         }
-    }
-}
-
-private struct MarkdownReply: View {
-    let source: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                if block.code {
-                    ScrollView(.horizontal) {
-                        Text(verbatim: block.text)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                    }
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: DesktopLayout.corner))
-                    .accessibilityLabel("Code block")
-                } else {
-                    let parsed = try? AttributedString(markdown: block.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-                    Text(parsed ?? AttributedString(block.text))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-    }
-
-    private var blocks: [(code: Bool, text: String)] {
-        var result: [(Bool, String)] = []
-        var lines: [String] = []
-        var code = false
-        for line in source.components(separatedBy: "\n") {
-            if line.hasPrefix("```") {
-                if !lines.isEmpty { result.append((code, lines.joined(separator: "\n"))) }
-                lines.removeAll(keepingCapacity: true)
-                code.toggle()
-            } else {
-                lines.append(line)
-            }
-        }
-        if !lines.isEmpty { result.append((code, lines.joined(separator: "\n"))) }
-        return result
     }
 }
