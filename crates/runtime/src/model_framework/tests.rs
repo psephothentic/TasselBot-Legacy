@@ -522,6 +522,7 @@ async fn credentials_and_endpoint_configurations_fail_closed() {
     let remote = Connection {
         config: serde_json::from_value(a).unwrap(),
         endpoint: Endpoint::new("https://example.com", false).unwrap(),
+        refresh_lock: tokio::sync::Mutex::new(()),
     };
     // A missing reference is checked before DNS or an HTTP request is made.
     assert!(matches!(
@@ -1089,11 +1090,12 @@ async fn oauth_pkce_device_flow_and_credential_lifecycle() {
 #[tokio::test]
 async fn media_providers_handle_images_and_video_polling() {
     use media::MediaGenerationProvider;
-    let img_body = json!({"data":[{"b64_json":"aGVsbG8="}],"usage":{"cost":0.04}}).to_string();
+    // Valid PNG header (\x89PNG\r\n\x1a\n) base64: iVBORw0KGgo=
+    let img_body = json!({"data":[{"b64_json":"iVBORw0KGgo="}],"usage":{"cost":0.04}}).to_string();
     let vid_create = json!({"id":"job_1","status":"pending","progress":0}).to_string();
     let vid_poll =
         json!({"id":"job_1","status":"completed","progress":100,"usage":{"cost":0.32}}).to_string();
-    let vid_bytes = b"MP4BYTES";
+    let vid_bytes = b"\x00\x00\x00\x18ftypisom";
     let (base, source) = server(vec![
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
@@ -1131,7 +1133,7 @@ async fn media_providers_handle_images_and_video_polling() {
         })
         .await
         .unwrap();
-    assert_eq!(img.bytes, b"hello");
+    assert_eq!(img.bytes, b"\x89PNG\r\n\x1a\n");
     assert_eq!(img.estimated_cost_usd_micros, Some(40_000));
 
     let job = or
@@ -1477,4 +1479,309 @@ async fn runtime_persistence_and_credential_store_drive_live_ipc_objective() {
     );
     client.request(Request::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_macos_keychain_crud_isolation_and_cleanup() {
+    use auth::CredentialStore;
+    let service = format!("com.tasselbot.test.{}", uuid::Uuid::new_v4());
+    let kc = auth::MacOsKeychainStore::with_service(service);
+    let cred_a = auth::StoredCredential::ApiKey {
+        key: "sk-disposable-a".into(),
+    };
+    let cred_b = auth::StoredCredential::ApiKey {
+        key: "sk-disposable-b".into(),
+    };
+    // Ensure cleanup even on assertion failure via guard.
+    struct Guard<'a>(&'a auth::MacOsKeychainStore);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.delete("conn-a");
+            let _ = self.0.delete("conn-b");
+        }
+    }
+    let _guard = Guard(&kc);
+
+    assert_eq!(kc.load("conn-a").unwrap(), None);
+    kc.save("conn-a", &cred_a).unwrap();
+    kc.save("conn-b", &cred_b).unwrap();
+    assert_eq!(kc.load("conn-a").unwrap(), Some(cred_a));
+    assert_eq!(kc.load("conn-b").unwrap(), Some(cred_b.clone()));
+
+    let rotated = auth::StoredCredential::ApiKey {
+        key: "sk-disposable-a-v2".into(),
+    };
+    kc.save("conn-a", &rotated).unwrap();
+    assert_eq!(kc.load("conn-a").unwrap(), Some(rotated));
+
+    kc.delete("conn-a").unwrap();
+    assert_eq!(kc.load("conn-a").unwrap(), None);
+    assert_eq!(kc.load("conn-b").unwrap(), Some(cred_b));
+}
+
+#[tokio::test]
+async fn concurrent_oauth_refresh_serializes_to_single_token_exchange() {
+    use auth::CredentialStore;
+    let tok_body =
+        r#"{"access_token":"single-fresh-tok","refresh_token":"ref-2","expires_in":3600}"#;
+    let (base, source) = server(vec![
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{tok_body}",
+            tok_body.len()
+        ),
+        success("c1"),
+        success("c2"),
+        success("c3"),
+        success("c4"),
+    ])
+    .await;
+    let store = Arc::new(auth::InMemoryCredentialStore::default());
+    store
+        .save(
+            "oauth-conc",
+            &auth::StoredCredential::OAuthToken {
+                access_token: "expired-tok".into(),
+                refresh_token: Some("ref-1".into()),
+                expires_at_unix_ms: Some(1_000),
+                token_url: format!("{base}token"),
+                client_id: Some("op-client".into()),
+            },
+        )
+        .unwrap();
+    let cfg = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "oauth-conc",
+            "protocol": "compatible",
+            "loopback": true,
+            "use_credential_store": true,
+            "base_url": base,
+            "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 128}]
+        }],
+        "route": [{"connection": "oauth-conc", "model": "wire/model"}],
+        "retries_per_target": 0
+    }))
+    .unwrap();
+    let framework = Arc::new(ModelFramework::from_json_with_store(&cfg, store).unwrap());
+    let (r1, r2, r3, r4) = tokio::join!(
+        framework.complete(request()),
+        framework.complete(request()),
+        framework.complete(request()),
+        framework.complete(request()),
+    );
+    assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok());
+    let captured = source.await.unwrap();
+    let token_hits = captured
+        .iter()
+        .filter(|(hdr, _)| hdr.starts_with("POST /fixture/v1/token "))
+        .count();
+    assert_eq!(token_hits, 1);
+}
+
+#[tokio::test]
+async fn ipc_model_registry_crud_role_routing_and_advisory_approval() {
+    use crate::{Runtime, RuntimePaths, client::IpcClient, ipc};
+    use tasselbot_protocol::{Request, Response as IpcResponse};
+    let (base, _source) = server(vec![]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(
+        Some(temp.path().join("data")),
+        Some(temp.path().join("run/s")),
+    )
+    .unwrap();
+    let store = Arc::new(auth::InMemoryCredentialStore::default());
+    let runtime = Arc::new(Runtime::open_with_credential_store(paths.clone(), store).unwrap());
+    let task = tokio::spawn(ipc::serve(runtime));
+    let client = IpcClient::new(&paths);
+    timeout(Duration::from_secs(3), async {
+        while client.request(Request::Health).await.is_err() {
+            sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+
+    let IpcResponse::ProviderInventory { providers } = client
+        .request(Request::ListProviderInventory)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ProviderInventory");
+    };
+    assert_eq!(providers.as_array().unwrap().len(), 49);
+
+    let IpcResponse::ModelConnectionUpdated {
+        connection_id,
+        reloaded,
+    } = client
+        .request(Request::UpsertModelConnection {
+            connection: json!({
+                "id": "ipc-conn",
+                "protocol": "compatible",
+                "loopback": true,
+                "use_credential_store": true,
+                "base_url": base,
+                "models": [{"id": "wire/model", "context_tokens": 16384, "output_tokens": 512}]
+            }),
+            api_key: Some("sk-ipc-secret-never-leaked".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ModelConnectionUpdated");
+    };
+    assert_eq!(connection_id, "ipc-conn");
+    assert!(reloaded);
+
+    let IpcResponse::ModelConnections { connections, .. } =
+        client.request(Request::ListModelConnections).await.unwrap()
+    else {
+        panic!("expected ModelConnections");
+    };
+    assert!(
+        !connections
+            .to_string()
+            .contains("sk-ipc-secret-never-leaked")
+    );
+    assert_eq!(connections[0]["status"], "connected");
+
+    let IpcResponse::ModelRoleRouting { roles } = client
+        .request(Request::SetModelRoleRouting {
+            roles: json!({
+                "main": {"connection": "ipc-conn", "model": "wire/model"},
+                "approval": {"connection": "ipc-conn", "model": "wire/model", "reasoning_effort": "low"}
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ModelRoleRouting");
+    };
+    assert_eq!(roles["approval"]["connection"], "ipc-conn");
+
+    let IpcResponse::ObjectiveCreated { run, .. } = client
+        .request(Request::CreateObjective {
+            agent_id: "fixture".into(),
+            request: "Test advisory".into(),
+            success_conditions: vec!["marker:ok".into()],
+            background_authorized: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ObjectiveCreated");
+    };
+    let IpcResponse::ApprovalAdvisory { assessment } = client
+        .request(Request::EvaluateApprovalAdvisory {
+            run_id: run.id,
+            tool_id: "demo.write_marker".into(),
+            summary: "Write marker".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ApprovalAdvisory");
+    };
+    assert_eq!(assessment["advisory_only"], true);
+
+    client
+        .request(Request::DisconnectModelConnection {
+            connection_id: "ipc-conn".into(),
+        })
+        .await
+        .unwrap();
+    let IpcResponse::ModelConnections { connections, .. } =
+        client.request(Request::ListModelConnections).await.unwrap()
+    else {
+        panic!("expected ModelConnections");
+    };
+    assert!(connections.as_array().unwrap().is_empty());
+
+    client.request(Request::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn media_validation_cancellation_and_artifact_persistence() {
+    assert!(media::validate_image_bytes(b"not-an-image").is_err());
+    assert!(media::validate_video_bytes(b"not-a-video").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(media::persist_media_artifact(dir.path(), "../escape.png", b"x").is_err());
+    let (saved, digest) =
+        media::persist_media_artifact(dir.path(), "out.png", b"\x89PNG\r\n\x1a\n").unwrap();
+    assert!(saved.exists());
+    assert_eq!(digest.len(), 64);
+
+    let or = media::OpenRouterMediaProvider::new(
+        "http://127.0.0.1:11434/v1",
+        true,
+        "TASSELBOT_TEST_MEDIA_KEY",
+        true,
+        false,
+    )
+    .unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(true);
+    let err = media::generate_image_cancellable(
+        &or,
+        media::ImageGenerationRequest {
+            model: "openai/gpt-image-2".into(),
+            prompt: "cancel me".into(),
+            size: None,
+            quality: None,
+        },
+        rx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, Error::Cancelled);
+}
+
+#[test]
+fn corrupted_models_json_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.json");
+    std::fs::write(&path, b"{not valid json").unwrap();
+    let store = Arc::new(auth::InMemoryCredentialStore::default());
+    assert!(matches!(
+        roles::ModelRegistryManager::open(&path, store),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn verify_free_models_cross_checks_live_catalog() {
+    let catalog = json!({
+        "data": [
+            {"id": "vendor/free:free", "pricing": {"prompt": "0", "completion": "0"}}
+        ]
+    })
+    .to_string();
+    let (base, source) = server(vec![format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{catalog}",
+        catalog.len()
+    )])
+    .await;
+    let cfg = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "or-free",
+            "provider": "openrouter",
+            "protocol": "compatible",
+            "loopback": true,
+            "free_only": true,
+            "base_url": base,
+            "models": [{
+                "id": "vendor/free:free",
+                "context_tokens": 8192,
+                "output_tokens": 512,
+                "price": {"input_usd_micros_per_million": 0, "output_usd_micros_per_million": 0}
+            }]
+        }],
+        "route": [{"connection": "or-free", "model": "vendor/free:free"}]
+    }))
+    .unwrap();
+    let fw = ModelFramework::from_json(&cfg).unwrap();
+    let verified = fw.verify_free_models("or-free").await.unwrap();
+    assert_eq!(verified, vec!["vendor/free:free"]);
+    source.await.unwrap();
 }

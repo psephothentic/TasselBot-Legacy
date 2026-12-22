@@ -7,8 +7,16 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{future::Future, pin::Pin, time::Duration};
-use tokio::time::timeout;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    future::Future,
+    io::Write,
+    path::{Path, PathBuf},
+    pin::Pin,
+    time::Duration,
+};
+use tokio::{sync::watch, time::timeout};
 
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024;
@@ -148,9 +156,10 @@ impl MediaGenerationProvider for OpenAiImagesProvider {
                 .as_str()
                 .ok_or_else(|| bad_response("missing b64_json image payload"))?;
             let bytes = decode_base64(b64)?;
+            let mime_type = validate_image_bytes(&bytes)?.to_owned();
             Ok(GeneratedImage {
                 model: request.model,
-                mime_type: "image/png".into(),
+                mime_type,
                 bytes,
                 estimated_cost_usd_micros: None,
             })
@@ -266,13 +275,14 @@ impl MediaGenerationProvider for OpenRouterMediaProvider {
                 .as_str()
                 .ok_or_else(|| bad_response("missing b64_json image payload"))?;
             let bytes = decode_base64(b64)?;
+            let mime_type = validate_image_bytes(&bytes)?.to_owned();
             let cost_micros = doc["usage"]["cost"]
                 .as_f64()
                 .filter(|c| *c >= 0.0 && c.is_finite())
                 .map(|c| (c * 1_000_000.0).round() as u64);
             Ok(GeneratedImage {
                 model: request.model,
-                mime_type: "image/png".into(),
+                mime_type,
                 bytes,
                 estimated_cost_usd_micros: cost_micros,
             })
@@ -367,7 +377,8 @@ impl MediaGenerationProvider for OpenRouterMediaProvider {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                job.mime_type = Some("video/mp4".into());
+                let mime = validate_video_bytes(&bytes)?;
+                job.mime_type = Some(mime.to_owned());
                 job.bytes = Some(bytes);
             }
             Ok(job)
@@ -405,6 +416,88 @@ fn parse_video_job(doc: &Value) -> Result<VideoJobStatus, Error> {
         bytes: None,
         estimated_cost_usd_micros: cost,
     })
+}
+
+pub fn validate_image_bytes(bytes: &[u8]) -> Result<&'static str, Error> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Ok("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Ok("image/webp")
+    } else {
+        Err(bad_response("unrecognized or unsafe image content"))
+    }
+}
+
+pub fn validate_video_bytes(bytes: &[u8]) -> Result<&'static str, Error> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Ok("video/mp4")
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Ok("video/webm")
+    } else {
+        Err(bad_response("unrecognized or unsafe video content"))
+    }
+}
+
+pub async fn generate_image_cancellable(
+    provider: &dyn MediaGenerationProvider,
+    request: ImageGenerationRequest,
+    mut cancelled: watch::Receiver<bool>,
+) -> Result<GeneratedImage, Error> {
+    if *cancelled.borrow() {
+        return Err(Error::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|c| *c) => Err(Error::Cancelled),
+        res = provider.generate_image(request) => res,
+    }
+}
+
+pub fn persist_media_artifact(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), Error> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename == "."
+        || filename == ".."
+    {
+        return Err(invalid("invalid media artifact filename"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(invalid("refusing symlink media artifact directory"));
+    }
+    let target = dir.join(filename);
+    let temp = dir.join(format!(".media-{}.tmp", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|_| Error::Unavailable("failed to create media temp file".into()))?
+    };
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|_| Error::Unavailable("failed to create media temp file".into()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error::Unavailable("failed to write media artifact".into()))?;
+    std::fs::rename(&temp, &target)
+        .map_err(|_| Error::Unavailable("failed to commit media artifact".into()))?;
+    let digest = hex::encode(Sha256::digest(bytes));
+    Ok((target, digest))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, Error> {

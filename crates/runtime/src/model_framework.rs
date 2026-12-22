@@ -144,6 +144,7 @@ pub struct Config {
 struct Connection {
     config: ConnectionConfig,
     endpoint: Endpoint,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Connection {
@@ -154,12 +155,18 @@ impl Connection {
         if let Some(cred) = store.load(&self.config.id)? {
             let now_ms = chrono::Utc::now().timestamp_millis();
             if cred.is_expired(now_ms) {
+                let _guard = self.refresh_lock.lock().await;
+                let latest = store.load(&self.config.id)?.unwrap_or(cred);
+                if !latest.is_expired(chrono::Utc::now().timestamp_millis()) {
+                    return Ok(Some(latest));
+                }
                 if let auth::StoredCredential::OAuthToken {
                     refresh_token: Some(_),
                     ..
-                } = &cred
+                } = &latest
                 {
-                    let refreshed = auth::refresh_oauth_token(&self.endpoint.client, &cred).await?;
+                    let refreshed =
+                        auth::refresh_oauth_token(&self.endpoint.client, &latest).await?;
                     store.save(&self.config.id, &refreshed)?;
                     return Ok(Some(refreshed));
                 }
@@ -345,6 +352,14 @@ impl ModelFramework {
                     "local CLI agent execution is disabled until it satisfies runtime isolation, cancellation, and policy-broker contracts",
                 ));
             }
+            if config.free_only
+                && let Some(provider_id) = &config.provider
+                && !catalog::lookup_provider(provider_id).is_some_and(|d| d.supports_free_only)
+            {
+                return Err(invalid(
+                    "provider does not support verified free_only routing",
+                ));
+            }
             let resolved_base = resolve_connection_base(&config)?;
             let endpoint = Endpoint::new(&resolved_base, config.loopback)?;
             if let Some(key) = &config.credential_env {
@@ -396,7 +411,14 @@ impl ModelFramework {
                     return Err(invalid("invalid model card or reasoning effort"));
                 }
             }
-            connections.insert(config.id.clone(), Connection { config, endpoint });
+            connections.insert(
+                config.id.clone(),
+                Connection {
+                    config,
+                    endpoint,
+                    refresh_lock: tokio::sync::Mutex::new(()),
+                },
+            );
         }
         let mut model_ids = Vec::new();
         let mut context = u32::MAX;
@@ -526,6 +548,30 @@ impl ModelFramework {
         })
         .await
         .map_err(|_| Error::Timeout)?
+    }
+
+    /// Cross-check configured `:free` models against the provider's live catalog pricing.
+    /// Fails closed if any configured model is missing or non-zero-cost in the catalog.
+    pub async fn verify_free_models(&self, connection_id: &str) -> Result<Vec<String>, Error> {
+        let conn = self
+            .connections
+            .get(connection_id)
+            .ok_or_else(|| invalid("unknown model connection"))?;
+        let catalog = self.discover_catalog(connection_id).await?;
+        let mut verified = Vec::new();
+        for card in &conn.config.models {
+            let entry = catalog
+                .iter()
+                .find(|m| m.id == card.id)
+                .ok_or_else(|| invalid("configured free model absent from provider catalog"))?;
+            if !entry.free || !card.id.ends_with(":free") {
+                return Err(invalid(
+                    "provider catalog reports non-free pricing for model",
+                ));
+            }
+            verified.push(card.id.clone());
+        }
+        Ok(verified)
     }
 
     /// Low-level inference entry point for callers with typed tool definitions.

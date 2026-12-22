@@ -1,6 +1,6 @@
 //! Provider credential lifecycle, OAuth PKCE / Device Code, macOS Keychain, and AWS SigV4.
 
-use super::{Error, invalid};
+use super::{Error, endpoint::Endpoint, invalid};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use reqwest::{
@@ -142,8 +142,10 @@ mod macos_keychain {
 
     const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
     const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -311,6 +313,9 @@ mod macos_keychain {
         let status = unsafe { SecItemCopyMatching(query.0, &raw mut result) };
         if status == ERR_SEC_ITEM_NOT_FOUND {
             return Ok(None);
+        }
+        if status == ERR_SEC_INTERACTION_NOT_ALLOWED || status == ERR_SEC_AUTH_FAILED {
+            return Err(Error::AuthenticationRequired);
         }
         if status != ERR_SEC_SUCCESS {
             return Err(Error::Unavailable(format!(
@@ -500,14 +505,28 @@ pub async fn refresh_oauth_token(
     .await
 }
 
+fn oauth_client_for(raw_url: &str) -> Result<Client, Error> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|_| invalid("invalid OAuth URL"))?;
+    let loopback = parsed
+        .host_str()
+        .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    Ok(Endpoint::new(raw_url, loopback)?.client)
+}
+
 pub async fn revoke_oauth_token(
     client: &Client,
     revoke_url: &str,
     token: &str,
 ) -> Result<(), Error> {
+    let _ = client;
+    let safe_client = oauth_client_for(revoke_url)?;
     let response = timeout(
         OAUTH_TIMEOUT,
-        client.post(revoke_url).form(&[("token", token)]).send(),
+        safe_client
+            .post(revoke_url)
+            .form(&[("token", token)])
+            .send(),
     )
     .await
     .map_err(|_| Error::Timeout)?
@@ -544,9 +563,11 @@ pub async fn start_device_code(
     client_id: &str,
     scope: &str,
 ) -> Result<DeviceCodePrompt, Error> {
+    let _ = client;
+    let safe_client = oauth_client_for(device_url)?;
     let response = timeout(
         OAUTH_TIMEOUT,
-        client
+        safe_client
             .post(device_url)
             .header("accept", "application/json")
             .form(&[("client_id", client_id), ("scope", scope)])
@@ -592,9 +613,11 @@ pub async fn poll_device_token(
     client_id: &str,
     device_code: &str,
 ) -> Result<DevicePollStatus, Error> {
+    let _ = client;
+    let safe_client = oauth_client_for(token_url)?;
     let response = timeout(
         OAUTH_TIMEOUT,
-        client
+        safe_client
             .post(token_url)
             .header("accept", "application/json")
             .form(&[
@@ -636,9 +659,11 @@ async fn oauth_token_request(
     client_id: Option<&str>,
     body: serde_json::Value,
 ) -> Result<StoredCredential, Error> {
+    let _ = client;
+    let safe_client = oauth_client_for(token_url)?;
     let response = timeout(
         OAUTH_TIMEOUT,
-        client
+        safe_client
             .post(token_url)
             .header("accept", "application/json")
             .json(&body)

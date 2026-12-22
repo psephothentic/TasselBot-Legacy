@@ -204,6 +204,9 @@ impl Runtime {
                     | Request::GetRun { .. }
                     | Request::ListRuns { .. }
                     | Request::ListEvents { .. }
+                    | Request::ListProviderInventory
+                    | Request::ListModelConnections
+                    | Request::GetModelRoleRouting
                     | Request::Shutdown
             )
         {
@@ -372,6 +375,159 @@ impl Runtime {
                 let dispatch_ids = self.store.set_background_execution(*enabled)?;
                 self.interrupt_dispatches(dispatch_ids).await;
                 Ok(Response::BackgroundExecution { enabled: *enabled })
+            }
+            Request::ListProviderInventory => {
+                let providers =
+                    serde_json::to_value(crate::model_framework::catalog::capability_matrix())
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                Ok(Response::ProviderInventory { providers })
+            }
+            Request::ListModelConnections => {
+                let (connections, roles) = {
+                    let mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    let conns = mgr
+                        .list_connections()
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                    (
+                        serde_json::to_value(conns)
+                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
+                        serde_json::to_value(mgr.role_routing())
+                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
+                    )
+                };
+                Ok(Response::ModelConnections { connections, roles })
+            }
+            Request::UpsertModelConnection {
+                connection,
+                api_key,
+            } => {
+                let conn: crate::model_framework::ConnectionConfig =
+                    serde_json::from_value(connection.clone()).map_err(|e| {
+                        RuntimeError::InvalidRequest(format!("invalid connection config: {e}"))
+                    })?;
+                let conn_id = conn.id.clone();
+                {
+                    let mut mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    if let Some(secret) = api_key {
+                        if secret.trim().is_empty() || secret.len() > 8192 {
+                            return Err(RuntimeError::InvalidRequest(
+                                "API key must be non-empty and at most 8192 bytes".into(),
+                            ));
+                        }
+                        mgr.credential_store()
+                            .save(
+                                &conn_id,
+                                &crate::model_framework::auth::StoredCredential::ApiKey {
+                                    key: secret.clone(),
+                                },
+                            )
+                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                    }
+                    let exists = mgr
+                        .list_connections()
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
+                        .iter()
+                        .any(|c| c.id == conn_id);
+                    if exists {
+                        mgr.update_connection(conn)
+                    } else {
+                        mgr.add_connection(conn)
+                    }
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                }
+                let reloaded = self
+                    .reload_model_framework()
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))
+                    .map(|_| true)?;
+                Ok(Response::ModelConnectionUpdated {
+                    connection_id: conn_id,
+                    reloaded,
+                })
+            }
+            Request::DisconnectModelConnection { connection_id } => {
+                {
+                    let mut mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    mgr.disconnect_connection(connection_id)
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                }
+                self.reload_model_framework()
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                Ok(Response::ModelConnectionDisconnected {
+                    connection_id: connection_id.clone(),
+                })
+            }
+            Request::SetModelRoleRouting { roles } => {
+                let parsed: crate::model_framework::roles::RoleRoutingConfig =
+                    serde_json::from_value(roles.clone()).map_err(|e| {
+                        RuntimeError::InvalidRequest(format!("invalid role routing: {e}"))
+                    })?;
+                let out = {
+                    let mut mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    mgr.set_role_routing(parsed)
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                    serde_json::to_value(mgr.role_routing())
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
+                };
+                self.reload_model_framework()
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                Ok(Response::ModelRoleRouting { roles: out })
+            }
+            Request::GetModelRoleRouting => {
+                let roles = {
+                    let mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    serde_json::to_value(mgr.role_routing())
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
+                };
+                Ok(Response::ModelRoleRouting { roles })
+            }
+            Request::EvaluateApprovalAdvisory {
+                run_id,
+                tool_id,
+                summary,
+            } => {
+                let _ = self
+                    .store
+                    .get_run(run_id)?
+                    .ok_or_else(|| RuntimeError::NotFound(format!("run {run_id}")))?;
+                let route = {
+                    let mgr = self.model_registry.lock().map_err(|_| {
+                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                    })?;
+                    mgr.resolve_role_route(
+                        crate::model_framework::roles::ModelRoleKind::Approval,
+                        None,
+                    )
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
+                };
+                let rec = if tool_id == DEMO_TOOL_ID && summary.len() <= 256 {
+                    crate::model_framework::roles::ApprovalRecommendation::LowRisk
+                } else {
+                    crate::model_framework::roles::ApprovalRecommendation::NeedsReview
+                };
+                let note = if route.is_empty() {
+                    format!("Advisory only (no approval model configured): {summary}")
+                } else {
+                    format!(
+                        "Advisory only (routed via {}:{}; cannot grant permissions): {summary}",
+                        route[0].connection, route[0].model
+                    )
+                };
+                let assessment =
+                    crate::model_framework::roles::ApprovalAssessment::advisory(rec, note);
+                Ok(Response::ApprovalAdvisory {
+                    assessment: serde_json::to_value(assessment)
+                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
+                })
             }
             Request::Shutdown => {
                 self.graceful_shutdown().await?;
