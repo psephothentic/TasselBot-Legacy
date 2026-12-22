@@ -900,3 +900,512 @@ async fn restart_reconciles_durable_dispatch_boundaries_without_blind_reexecutio
     client.request(Request::Shutdown).await.unwrap();
     runtime.wait().unwrap();
 }
+
+#[tokio::test]
+async fn conversations_stream_cancel_repeat_and_recover_in_the_runtime_process() {
+    use tasselbot_protocol::{
+        MessagePart, MessageRecord, MessageStatus, RepeatMode, TeammateProfile,
+    };
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    async fn watch(client: &IpcClient, message: &MessageRecord) -> MessageRecord {
+        let Response::Message { message } = client
+            .request(Request::WatchMessage {
+                message_id: message.id.clone(),
+                after_revision: message.revision,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected message")
+        };
+        message
+    }
+
+    async fn watch_until(
+        client: &IpcClient,
+        mut message: MessageRecord,
+        ready: impl Fn(&MessageRecord) -> bool,
+    ) -> MessageRecord {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready(&message) {
+                message = watch(client, &message).await;
+            }
+            message
+        })
+        .await
+        .expect("conversation update deadline")
+    }
+
+    async fn send(client: &IpcClient, conversation: &str, text: &str) -> MessageRecord {
+        let request = Request::SendMessage {
+            conversation_id: conversation.into(),
+            message_id: Uuid::new_v4().to_string(),
+            parts: vec![MessagePart::Text(text.into())],
+        };
+        let Response::Message { message } = client.request(request.clone()).await.unwrap() else {
+            panic!("expected new stream")
+        };
+        let Response::Message { message: duplicate } = client.request(request).await.unwrap()
+        else {
+            panic!("expected idempotent operation")
+        };
+        assert_eq!(duplicate.id, message.id);
+        message
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let provider = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut socket = BufReader::new(socket);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = length.trim().parse().unwrap();
+                    }
+                }
+                let mut data = vec![0; content_length];
+                socket.read_exact(&mut data).await.unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                assert!(request["tools"].is_null(), "chat must not send tools");
+                assert!(
+                    request["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Fixture teammate")
+                );
+                let model = request["model"].as_str().unwrap();
+                let text = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                let delta = serde_json::json!({"choices": [{"delta": {"content": format!("{model} first")}}]});
+                let start = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n"
+                );
+                if socket.write_all(start.as_bytes()).await.is_err() {
+                    return;
+                }
+                let wait = if text.contains("slow") { 1_400 } else { 220 };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if text == "disconnect early" {
+                    return;
+                }
+                let _ = socket.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\" and last\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n").await;
+            });
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("data");
+    let socket_path = directory.path().join("run/s");
+    let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
+    let client = IpcClient::new(&paths);
+    let startup = Instant::now();
+    let mut runtime = start_runtime(&data_dir, &socket_path);
+    wait_for_runtime(&client).await;
+    let startup_ms = startup.elapsed().as_millis();
+
+    let response = client
+        .request(Request::SaveTeammate {
+            teammate_id: None,
+            profile: TeammateProfile {
+                name: "Fixture teammate".into(),
+                description: "Process test".into(),
+                avatar: "leaf".into(),
+                role: "Research".into(),
+                instructions: "Use short lines.".into(),
+                marker_enabled: true,
+            },
+        })
+        .await
+        .unwrap();
+    let Response::Teammate { teammate } = response else {
+        panic!("expected teammate")
+    };
+    let mut conversations = Vec::new();
+    for name in ["First thread", "Second thread"] {
+        let Response::Conversation { conversation } = client
+            .request(Request::CreateConversation {
+                teammate_id: teammate.id.clone(),
+                title: name.into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected conversation")
+        };
+        conversations.push(conversation.id);
+    }
+    let [one, two] = &conversations[..] else {
+        unreachable!()
+    };
+    assert!(
+        client
+            .request(Request::SendMessage {
+                conversation_id: one.clone(),
+                message_id: Uuid::new_v4().to_string(),
+                parts: vec![MessagePart::Text("Hello".into())],
+            })
+            .await
+            .is_err()
+    );
+
+    for (id, model) in [("first", "fixture/first"), ("second", "fixture/second")] {
+        client.request(Request::UpsertModelConnection {
+            connection: serde_json::json!({
+                "id": id, "protocol": "compatible", "base_url": format!("http://{address}/v1"),
+                "loopback": true, "models": [{ "id": model, "context_tokens": 8192, "output_tokens": 256 }]
+            }),
+            api_key: None,
+        }).await.unwrap();
+    }
+    let routing = |overrides: serde_json::Value| Request::SetModelRoleRouting {
+        roles: serde_json::json!({
+            "main": { "connection": "first", "model": "fixture/first" },
+            "agent_overrides": overrides,
+        }),
+    };
+    client
+        .request(routing(serde_json::json!({ teammate.id.clone(): {
+            "connection": "second", "model": "fixture/second"
+        }})))
+        .await
+        .unwrap();
+    let concurrent = Instant::now();
+    let (first, second) = tokio::join!(
+        send(&client, one, "slow first"),
+        send(&client, two, "slow second")
+    );
+    let (first, second) = tokio::join!(
+        watch_until(&client, first, |m| !m.parts.is_empty()),
+        watch_until(&client, second, |m| !m.parts.is_empty())
+    );
+    let concurrent_first_delta_ms = concurrent.elapsed().as_millis();
+    assert_eq!(first.status, MessageStatus::Streaming);
+    assert_eq!(second.status, MessageStatus::Streaming);
+    assert_eq!(
+        first.parts,
+        [MessagePart::Text("fixture/second first".into())]
+    );
+    client
+        .request(routing(serde_json::json!({})))
+        .await
+        .unwrap();
+    let started_stop = Instant::now();
+    let Response::Message { message: cancelled } = client
+        .request(Request::StopMessage {
+            message_id: first.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected cancelled response")
+    };
+    let stop_ms = started_stop.elapsed().as_millis();
+    assert_eq!(cancelled.status, MessageStatus::Cancelled);
+    assert_eq!(cancelled.parts, first.parts);
+    let second = watch_until(&client, second, |m| m.status != MessageStatus::Streaming).await;
+    assert_eq!(second.status, MessageStatus::Completed, "{second:?}");
+    assert_eq!(
+        second.attribution.as_ref().unwrap().model_id,
+        "fixture/second"
+    );
+
+    let repeat = Request::RepeatMessage {
+        message_id: first.id.clone(),
+        attempt_id: Uuid::new_v4().to_string(),
+        mode: RepeatMode::Retry,
+    };
+    let Response::Message { message: retry } = client.request(repeat).await.unwrap() else {
+        panic!("expected retry response")
+    };
+    let retry = watch_until(&client, retry, |m| m.status != MessageStatus::Streaming).await;
+    assert_eq!(retry.status, MessageStatus::Completed);
+    assert_eq!(retry.replaces_id, Some(first.id));
+    assert_eq!(retry.input_id, first.input_id);
+    assert_eq!(
+        retry.attribution.as_ref().unwrap().model_id,
+        "fixture/first"
+    );
+
+    let incomplete = send(&client, one, "disconnect early").await;
+    let incomplete = watch_until(&client, incomplete, |m| {
+        m.status != MessageStatus::Streaming
+    })
+    .await;
+    assert_eq!(incomplete.status, MessageStatus::Failed);
+    assert!(!incomplete.parts.is_empty());
+
+    let interrupted = send(&client, two, "slow restart").await;
+    let interrupted = watch_until(&client, interrupted, |m| !m.parts.is_empty()).await;
+    assert_eq!(interrupted.status, MessageStatus::Streaming);
+    let Response::ConversationPage {
+        runtime_instance_id: previous_instance,
+        messages: before_restart,
+        ..
+    } = client
+        .request(Request::ReadConversation {
+            conversation_id: two.clone(),
+            before_position: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected scoped transcript")
+    };
+    assert_eq!(
+        before_restart.last().unwrap().status,
+        MessageStatus::Streaming
+    );
+    runtime.kill().unwrap();
+    runtime.wait().unwrap();
+    let restart_start = Instant::now();
+    let mut runtime = start_runtime(&data_dir, &socket_path);
+    wait_for_runtime(&client).await;
+    let restart_ms = restart_start.elapsed().as_millis();
+    let listing = Instant::now();
+    let Response::ConversationPage {
+        runtime_instance_id,
+        conversation,
+        messages,
+        ..
+    } = client
+        .request(Request::ReadConversation {
+            conversation_id: two.clone(),
+            before_position: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected persisted scoped history")
+    };
+    assert_ne!(previous_instance, runtime_instance_id);
+    assert_eq!(conversation.id, *two);
+    let conversation_load_ms = listing.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.last().unwrap().status, MessageStatus::Interrupted);
+    assert_eq!(messages.last().unwrap().parts, interrupted.parts);
+    assert!(
+        matches!(client.request(Request::ListObjectives { limit: 10 }).await.unwrap(),
+        Response::Objectives { objectives } if objectives.is_empty())
+    );
+    let Response::Teammates { teammates } = client
+        .request(Request::ListTeammates { after: None })
+        .await
+        .unwrap()
+    else {
+        panic!("expected persisted teammates")
+    };
+    assert_eq!(teammates[0].id, teammate.id);
+    assert!(!teammates[0].generating);
+
+    let Response::ObjectiveCreated { objective, run } = client
+        .request(Request::CreateConversationObjective {
+            conversation_id: one.clone(),
+            request: "Verify a scoped marker".into(),
+            success_conditions: vec!["marker:mission four proof".into()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected linked objective")
+    };
+    assert_eq!(objective.agent_id, teammate.id);
+    assert!(
+        matches!(client.request(Request::ListConversationObjectiveLinks { objective_ids: vec![objective.id] }).await.unwrap(),
+        Response::ConversationObjectiveLinks { links } if links[0].conversation_id == *one)
+    );
+    client
+        .request(Request::StartRun {
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::PauseRun {
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::ResumeRun {
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    let operation = Request::ExecuteDemoAction {
+        run_id: run.id.clone(),
+        step_id: "conversation-marker".into(),
+        call_id: "conversation-marker".into(),
+        message: "mission four proof".into(),
+    };
+    let Response::ApprovalRequired { approval_id, .. } =
+        client.request(operation.clone()).await.unwrap()
+    else {
+        panic!("marker write must go through authorization")
+    };
+    client
+        .request(Request::Approve {
+            approval_id,
+            allow: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(client.request(operation).await.unwrap(), Response::Dispatch { intent, .. } if intent.status == DispatchStatus::Completed)
+    );
+    assert!(
+        matches!(client.request(Request::CompleteRun { run_id: run.id.clone() }).await.unwrap(),
+        Response::CommandAccepted { run } if run.status == RunStatus::Completed)
+    );
+    assert!(
+        matches!(client.request(Request::GetRunActivity { run_id: run.id }).await.unwrap(),
+        Response::RunActivity { approvals, artifacts } if approvals[0]["status"] == "allowed" && artifacts[0]["path"].is_string())
+    );
+
+    client.request(Request::Shutdown).await.unwrap();
+    assert!(runtime.wait().unwrap().success());
+    provider.abort();
+    println!(
+        "Process fixture: ready={startup_ms} ms, restart={restart_ms} ms, concurrent first deltas={concurrent_first_delta_ms} ms, stop IPC={stop_ms} ms, four-message load={conversation_load_ms:.3} ms"
+    );
+}
+
+#[tokio::test]
+async fn conversation_snapshot_cursor_stays_scoped_through_archive() {
+    use tasselbot_protocol::{ConversationRecord, MessageRecord, TeammateProfile};
+    use uuid::Uuid;
+
+    async fn snapshot(
+        client: &IpcClient,
+        id: &str,
+        cursor: Option<u64>,
+    ) -> (ConversationRecord, Vec<MessageRecord>, bool) {
+        let Response::ConversationPage {
+            conversation,
+            messages,
+            has_older,
+            ..
+        } = client
+            .request(Request::ReadConversation {
+                conversation_id: id.into(),
+                before_position: cursor,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a scoped conversation page");
+        };
+        (conversation, messages, has_older)
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("data");
+    let socket_path = directory.path().join("run/s");
+    let paths = RuntimePaths::resolve(Some(data_dir.clone()), Some(socket_path.clone())).unwrap();
+    let client = IpcClient::new(&paths);
+    let mut runtime = start_runtime(&data_dir, &socket_path);
+    wait_for_runtime(&client).await;
+
+    let Response::Teammate { teammate } = client
+        .request(Request::SaveTeammate {
+            teammate_id: None,
+            profile: TeammateProfile {
+                name: "Snapshot fixture".into(),
+                description: String::new(),
+                avatar: "leaf".into(),
+                role: "Reviewer".into(),
+                instructions: String::new(),
+                marker_enabled: false,
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected fixture teammate")
+    };
+    let mut ids = Vec::new();
+    for title in ["Paged", "Other"] {
+        let Response::Conversation { conversation } = client
+            .request(Request::CreateConversation {
+                teammate_id: teammate.id.clone(),
+                title: title.into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected fixture conversation")
+        };
+        ids.push(conversation.id);
+    }
+
+    // Seed a durable transcript fixture with interleaved positions across two
+    // conversations. All reads and archival below use the authenticated socket.
+    {
+        let mut db = rusqlite::Connection::open(&paths.database_path).unwrap();
+        let transaction = db.transaction().unwrap();
+        for i in 0..40 {
+            for conversation in &ids {
+                let parts = serde_json::json!([{ "type": "text", "text": format!("Fixture {i}") }]);
+                transaction
+                    .execute(
+                        "INSERT INTO conversation_messages
+                    (id, conversation_id, role, parts_json, status, created_at)
+                    VALUES (?1, ?2, 'user', ?3, 'completed', '2026-12-22')",
+                        rusqlite::params![
+                            Uuid::new_v4().to_string(),
+                            conversation,
+                            parts.to_string()
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+    }
+    let (paged, latest, has_older) = snapshot(&client, &ids[0], None).await;
+    assert!(!paged.archived && has_older);
+    assert_eq!(latest.len(), 32);
+    let (_, other, _) = snapshot(&client, &ids[1], None).await;
+    assert!(
+        other
+            .iter()
+            .all(|message| message.conversation_id == ids[1])
+    );
+
+    client
+        .request(Request::ArchiveConversation {
+            conversation_id: ids[0].clone(),
+        })
+        .await
+        .unwrap();
+    let (archived, earlier, has_older) =
+        snapshot(&client, &ids[0], Some(latest.first().unwrap().position)).await;
+    assert!(archived.archived && !has_older);
+    let (reloaded, authoritative, _) = snapshot(&client, &ids[0], None).await;
+    assert_eq!(reloaded, archived);
+    assert_eq!(authoritative, latest);
+    assert_eq!(earlier.len(), 8);
+    assert!(
+        earlier
+            .iter()
+            .chain(&authoritative)
+            .all(|message| message.conversation_id == ids[0])
+    );
+    assert!(earlier.last().unwrap().position < latest.first().unwrap().position);
+    assert!(matches!(
+        client.request(Request::ListConversations { teammate_id: teammate.id, before: None }).await.unwrap(),
+        Response::Conversations { conversations } if conversations.iter().any(|record| record.id == ids[0] && record.archived)
+    ));
+    client.request(Request::Shutdown).await.unwrap();
+    assert!(runtime.wait().unwrap().success());
+}

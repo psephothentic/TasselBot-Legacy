@@ -6,6 +6,18 @@ private let mainWindowID = "main"
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var openWindow: OpenWindowAction?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NativeVerification.record("will_finish_launching")
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard NativeVerification.enabled else { return }
+        var usage = rusage()
+        if getrusage(RUSAGE_SELF, &usage) == 0 {
+            NativeVerification.record("peak_rss_bytes", value: String(usage.ru_maxrss))
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         guard !hasVisibleWindows, let openWindow else { return true }
 
@@ -26,17 +38,36 @@ struct TasselBotApp: App {
         WindowGroup("TasselBot", id: mainWindowID) {
             MainWindow(appDelegate: appDelegate)
         }
+        .defaultSize(width: 1050, height: 680)
         .windowResizability(.contentMinSize)
     }
 }
 
 private struct MainWindow: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let appDelegate: AppDelegate
 
     var body: some View {
         ContentView()
             .frame(minWidth: 760, minHeight: 520)
-            .onAppear { appDelegate.openWindow = openWindow }
+            .background {
+                if NativeVerification.enabled {
+                    NativeDrawProbe().allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .onAppear {
+                appDelegate.openWindow = openWindow
+                NativeVerification.record("content_appeared")
+                tracePresentation()
+            }
+            .onChange(of: colorScheme) { _ in tracePresentation() }
+            .onChange(of: reduceMotion) { _ in tracePresentation() }
+    }
+
+    private func tracePresentation() {
+        NativeVerification.record("presentation",
+                                  value: "\(colorScheme == .dark ? "dark" : "light") reduce_motion=\(reduceMotion)")
     }
 }

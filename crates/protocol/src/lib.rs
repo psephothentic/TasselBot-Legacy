@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod conversations;
+pub use conversations::*;
+
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
@@ -103,6 +106,89 @@ pub enum Request {
         run_id: String,
         tool_id: String,
         summary: String,
+    },
+    ListTeammates {
+        after: Option<String>,
+    },
+    SaveTeammate {
+        teammate_id: Option<String>,
+        profile: TeammateProfile,
+    },
+    ArchiveTeammate {
+        teammate_id: String,
+    },
+    ListConversations {
+        teammate_id: String,
+        before: Option<ConversationCursor>,
+    },
+    CreateConversation {
+        teammate_id: String,
+        title: String,
+    },
+    RenameConversation {
+        conversation_id: String,
+        title: String,
+    },
+    ArchiveConversation {
+        conversation_id: String,
+    },
+    ReadConversation {
+        conversation_id: String,
+        before_position: Option<u64>,
+    },
+    ListMessages {
+        conversation_id: String,
+        before_position: Option<u64>,
+    },
+    SendMessage {
+        conversation_id: String,
+        message_id: String,
+        parts: Vec<MessagePart>,
+    },
+    RepeatMessage {
+        message_id: String,
+        attempt_id: String,
+        mode: RepeatMode,
+    },
+    StopMessage {
+        message_id: String,
+    },
+    WatchMessage {
+        message_id: String,
+        after_revision: u64,
+    },
+    CreateConversationObjective {
+        conversation_id: String,
+        request: String,
+        success_conditions: Vec<String>,
+    },
+    ListConversationObjectiveLinks {
+        objective_ids: Vec<String>,
+    },
+    UpdateModelCredential {
+        connection_id: String,
+        api_key: String,
+    },
+    SetTeammateModel {
+        teammate_id: String,
+        target: Option<Value>,
+    },
+    CompareAndSetModelRoleRouting {
+        expected: Value,
+        roles: Value,
+    },
+    GetConversation {
+        conversation_id: String,
+    },
+    SaveModelCard {
+        connection_id: String,
+        card: Value,
+    },
+    GetRunActivity {
+        run_id: String,
+    },
+    DiscoverModels {
+        connection_id: String,
     },
     Shutdown,
 }
@@ -229,6 +315,41 @@ pub enum Response {
     },
     ApprovalAdvisory {
         assessment: Value,
+    },
+    Teammates {
+        teammates: Vec<TeammateRecord>,
+    },
+    Teammate {
+        teammate: TeammateRecord,
+    },
+    Conversations {
+        conversations: Vec<ConversationRecord>,
+    },
+    Conversation {
+        conversation: ConversationRecord,
+    },
+    ConversationPage {
+        runtime_instance_id: String,
+        conversation: ConversationRecord,
+        messages: Vec<MessageRecord>,
+        has_older: bool,
+    },
+    Messages {
+        messages: Vec<MessageRecord>,
+        has_older: bool,
+    },
+    Message {
+        message: MessageRecord,
+    },
+    ConversationObjectiveLinks {
+        links: Vec<ConversationObjectiveLink>,
+    },
+    RunActivity {
+        approvals: Value,
+        artifacts: Value,
+    },
+    DiscoveredModels {
+        models: Value,
     },
     ShutdownAccepted,
 }

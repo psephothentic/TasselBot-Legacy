@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -70,6 +70,29 @@ pub trait CredentialStore: Send + Sync {
     fn save(&self, connection_id: &str, credential: &StoredCredential) -> Result<(), Error>;
     fn load(&self, connection_id: &str) -> Result<Option<StoredCredential>, Error>;
     fn delete(&self, connection_id: &str) -> Result<(), Error>;
+}
+
+type RefreshLock = tokio::sync::Mutex<()>;
+type RefreshLocks = HashMap<(usize, String), Weak<RefreshLock>>;
+static REFRESH_LOCKS: OnceLock<Mutex<RefreshLocks>> = OnceLock::new();
+
+pub(crate) fn credential_refresh_lock(
+    store: &Arc<dyn CredentialStore>,
+    connection: &str,
+) -> Result<Arc<RefreshLock>, Error> {
+    let store_id = Arc::as_ptr(store) as *const () as usize;
+    let mut locks = REFRESH_LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| Error::Unavailable("credential coordination unavailable".into()))?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let key = (store_id, connection.to_owned());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(RefreshLock::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 #[derive(Default)]

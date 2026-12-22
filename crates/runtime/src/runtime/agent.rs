@@ -246,7 +246,7 @@ impl Runtime {
             deadline: now() + limits.duration_ms,
             markers,
             approach: None,
-            provider: self.current_model().capabilities().provider_id,
+            provider: self.current_model()?.capabilities().provider_id,
             phase: ModelPurpose::Plan,
             plan: vec![],
             verified: vec![],
@@ -291,7 +291,7 @@ impl Runtime {
         state: &mut State,
         objective: &ObjectiveRecord,
     ) -> Result<std::result::Result<Decision, ModelFailure>> {
-        let active_model = self.current_model();
+        let active_model = self.current_model()?;
         let caps = active_model.capabilities();
         if caps.provider_id != state.provider {
             return Ok(Err(ModelFailure::Stop("configured provider changed")));

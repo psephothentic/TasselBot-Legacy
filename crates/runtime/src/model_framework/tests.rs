@@ -101,7 +101,18 @@ async fn server(replies: Vec<String>) -> (String, JoinHandle<Vec<(String, Value)
         for reply in replies {
             let (mut socket, _) = listener.accept().await.unwrap();
             requests.push(read_request(&mut socket).await);
-            for part in reply.as_bytes().chunks(17) {
+            // Each fixture handles one request per socket. Advertise that
+            // contract so the client never races a closed keep-alive connection.
+            let (headers, body) = reply.split_once("\r\n\r\n").expect("fixture HTTP headers");
+            let response = if headers
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("connection:"))
+            {
+                reply
+            } else {
+                format!("{headers}\r\nConnection: close\r\n\r\n{body}")
+            };
+            for part in response.as_bytes().chunks(17) {
                 match socket.write_all(part).await {
                     Ok(()) => {}
                     Err(error)
@@ -522,7 +533,7 @@ async fn credentials_and_endpoint_configurations_fail_closed() {
     let remote = Connection {
         config: serde_json::from_value(a).unwrap(),
         endpoint: Endpoint::new("https://example.com", false).unwrap(),
-        refresh_lock: tokio::sync::Mutex::new(()),
+        refresh_lock: Arc::default(),
     };
     // A missing reference is checked before DNS or an HTTP request is made.
     assert!(matches!(
@@ -1571,12 +1582,13 @@ async fn concurrent_oauth_refresh_serializes_to_single_token_exchange() {
         "retries_per_target": 0
     }))
     .unwrap();
-    let framework = Arc::new(ModelFramework::from_json_with_store(&cfg, store).unwrap());
+    let first = ModelFramework::from_json_with_store(&cfg, store.clone()).unwrap();
+    let second = ModelFramework::from_json_with_store(&cfg, store).unwrap();
     let (r1, r2, r3, r4) = tokio::join!(
-        framework.complete(request()),
-        framework.complete(request()),
-        framework.complete(request()),
-        framework.complete(request()),
+        first.complete(request()),
+        second.complete(request()),
+        first.complete(request()),
+        second.complete(request()),
     );
     assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok());
     let captured = source.await.unwrap();
@@ -1989,7 +2001,7 @@ async fn free_only_generation_refuses_stale_changed_or_unreachable_catalog() {
     let (base, source) = server(vec![
         // 1st complete(): catalog verified + chat completion
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{free_cat}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{free_cat}",
             free_cat.len()
         ),
         success("free-ok-1"),
@@ -1997,11 +2009,11 @@ async fn free_only_generation_refuses_stale_changed_or_unreachable_catalog() {
         success("free-ok-2"),
         // 3rd complete() after cache expiry: catalog changed to paid -> refused before chat!
         format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{paid_cat}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{paid_cat}",
             paid_cat.len()
         ),
         // 4th complete() after cache expiry: catalog returns 503 -> refused before chat!
-        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n".to_string(),
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
     ])
     .await;
     let cfg = serde_json::to_vec(&json!({
@@ -2039,6 +2051,9 @@ async fn free_only_generation_refuses_stale_changed_or_unreachable_catalog() {
         Err(Error::Unavailable(_))
     ));
 
-    let captured = source.await.unwrap();
+    let captured = timeout(Duration::from_secs(3), source)
+        .await
+        .expect("fixture did not observe the expected requests")
+        .unwrap();
     assert_eq!(captured.len(), 5);
 }

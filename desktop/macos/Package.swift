@@ -5,5 +5,8 @@ let package = Package(
     name: "TasselBotDesktop",
     platforms: [.macOS(.v13)],
     products: [.executable(name: "TasselBotDesktop", targets: ["TasselBotDesktop"])],
-    targets: [.executableTarget(name: "TasselBotDesktop")]
+    targets: [
+        .executableTarget(name: "TasselBotDesktop"),
+        .testTarget(name: "TasselBotDesktopTests", dependencies: ["TasselBotDesktop"]),
+    ]
 )

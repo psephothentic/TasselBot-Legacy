@@ -433,7 +433,10 @@ fn version_one_migration_keeps_completed_objective() {
           INSERT INTO runs(id,objective_id,status,created_at,updated_at,outcome) VALUES('r','old','completed','t','t','verified');").unwrap();
     }
     let rt = Runtime::open(paths).unwrap();
-    assert_eq!(rt.store.schema_version().unwrap(), 2);
+    assert_eq!(
+        rt.store.schema_version().unwrap(),
+        crate::store::DATABASE_SCHEMA_VERSION
+    );
     assert_eq!(
         rt.store.get_objective("old").unwrap().unwrap().request,
         "historical"
