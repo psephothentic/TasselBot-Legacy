@@ -86,6 +86,24 @@ pub enum Request {
     SetBackgroundExecution {
         enabled: bool,
     },
+    ListProviderInventory,
+    ListModelConnections,
+    UpsertModelConnection {
+        connection: Value,
+        api_key: Option<String>,
+    },
+    DisconnectModelConnection {
+        connection_id: String,
+    },
+    SetModelRoleRouting {
+        roles: Value,
+    },
+    GetModelRoleRouting,
+    EvaluateApprovalAdvisory {
+        run_id: String,
+        tool_id: String,
+        summary: String,
+    },
     Shutdown,
 }
 
@@ -191,6 +209,26 @@ pub enum Response {
     },
     BackgroundExecution {
         enabled: bool,
+    },
+    ProviderInventory {
+        providers: Value,
+    },
+    ModelConnections {
+        connections: Value,
+        roles: Value,
+    },
+    ModelConnectionUpdated {
+        connection_id: String,
+        reloaded: bool,
+    },
+    ModelConnectionDisconnected {
+        connection_id: String,
+    },
+    ModelRoleRouting {
+        roles: Value,
+    },
+    ApprovalAdvisory {
+        assessment: Value,
     },
     ShutdownAccepted,
 }

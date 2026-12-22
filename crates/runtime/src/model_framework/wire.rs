@@ -1,4 +1,4 @@
-use super::{Error, ModelCard, Protocol, bad_response, invalid};
+use super::{Error, ModelCard, Protocol, bad_response, invalid, protocols};
 use crate::model_provider::{
     ModelFinishReason as Finish, ModelMessage, ModelRole, ModelStreamEvent, ModelToolCall,
     ModelUsage, ToolDefinition,
@@ -10,11 +10,27 @@ use tokio::sync::mpsc;
 pub(super) fn payload(
     protocol: Protocol,
     card: &ModelCard,
+    free_only: bool,
     messages: &[ModelMessage],
     output: u32,
     schema: Option<&Value>,
     tools: &[ToolDefinition],
 ) -> Value {
+    match protocol {
+        Protocol::OpenaiResponses => {
+            return protocols::responses_payload(card, messages, output, schema, tools);
+        }
+        Protocol::GoogleGemini | Protocol::GoogleVertex => {
+            return protocols::gemini_payload(card, messages, output, schema, tools);
+        }
+        Protocol::AmazonBedrock => {
+            return protocols::bedrock_payload(messages, output, schema, tools);
+        }
+        Protocol::LocalCli => {
+            return json!({"model": card.id, "messages": messages});
+        }
+        _ => {}
+    }
     // TasselBot's existing tool turns are evidence summaries, with no wire
     // call identifier. Keep their origin explicit without inventing a tool turn.
     let mut history: Vec<(&str, String)> = Vec::new();
@@ -70,7 +86,7 @@ pub(super) fn payload(
                 value["output_config"] = json!({"effort":effort});
             }
         }
-        Protocol::Openai | Protocol::Compatible => {
+        Protocol::Openai | Protocol::Compatible | Protocol::AzureOpenai => {
             let field = if protocol == Protocol::Openai || card.max_completion_tokens {
                 "max_completion_tokens"
             } else {
@@ -83,22 +99,57 @@ pub(super) fn payload(
             if let Some(effort) = card.reasoning_effort {
                 value["reasoning_effort"] = json!(effort);
             }
-            if schema.is_some() && card.json_mode {
-                value["response_format"] = json!({"type":"json_object"});
+            if let Some(schema) = schema {
+                if card.structured_outputs {
+                    let mut schema = schema.clone();
+                    if protocol == Protocol::Compatible {
+                        scrub(&mut schema);
+                    }
+                    value["response_format"] = json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "tasselbot_response",
+                            "strict": true,
+                            "schema": schema
+                        }
+                    });
+                } else if card.json_mode {
+                    value["response_format"] = json!({"type":"json_object"});
+                }
+            }
+            if protocol == Protocol::Compatible && (card.require_parameters || free_only) {
+                let mut provider = serde_json::Map::new();
+                if card.require_parameters {
+                    provider.insert("require_parameters".into(), Value::Bool(true));
+                }
+                if free_only {
+                    provider.insert("allow_fallbacks".into(), Value::Bool(false));
+                }
+                value["provider"] = Value::Object(provider);
             }
         }
+        Protocol::OpenaiResponses
+        | Protocol::GoogleGemini
+        | Protocol::GoogleVertex
+        | Protocol::AmazonBedrock
+        | Protocol::LocalCli => {}
     }
     if !tools.is_empty() {
         value["tools"] = json!(tools.iter().map(|tool| {
             match protocol {
                 Protocol::Anthropic => json!({"name":tool.name,"description":tool.description,"input_schema":tool.arguments}),
-                Protocol::Openai | Protocol::Compatible => {
+                Protocol::Openai | Protocol::Compatible | Protocol::AzureOpenai => {
                     let mut schema = tool.arguments.clone();
                     if protocol == Protocol::Compatible {
                         scrub(&mut schema);
                     }
                     json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":schema}})
                 }
+                Protocol::OpenaiResponses
+                | Protocol::GoogleGemini
+                | Protocol::GoogleVertex
+                | Protocol::AmazonBedrock
+                | Protocol::LocalCli => Value::Null,
             }
         }).collect::<Vec<_>>());
     }
@@ -172,6 +223,12 @@ impl Reply {
         if self.done {
             return Err(bad_response("event follows terminal marker"));
         }
+        if protocol == Protocol::OpenaiResponses {
+            return protocols::accept_responses_sse(self, data, events);
+        }
+        if matches!(protocol, Protocol::GoogleGemini | Protocol::GoogleVertex) {
+            return protocols::accept_gemini_sse(self, data, events);
+        }
         if data == "[DONE]" && protocol != Protocol::Anthropic {
             self.done = true;
             return Ok(());
@@ -186,6 +243,41 @@ impl Reply {
         } else {
             self.chat(&value, events)
         }
+    }
+
+    pub(super) fn push_text(
+        &mut self,
+        delta: &str,
+        events: Option<&mpsc::Sender<ModelStreamEvent>>,
+    ) -> Result<(), Error> {
+        self.text(delta, events)
+    }
+
+    pub(super) fn push_tool_delta(
+        &mut self,
+        index: u64,
+        id: &str,
+        name: &str,
+        args: &str,
+    ) -> Result<(), Error> {
+        if index >= 64 {
+            return Err(bad_response("invalid tool index"));
+        }
+        let tool = self.tools.entry(index).or_default();
+        append_limited(&mut tool.id, id, 256)?;
+        append_limited(&mut tool.name, name, 128)?;
+        append_limited(&mut tool.input, args, 64 * 1024)?;
+        Ok(())
+    }
+
+    pub(super) fn set_request_id(&mut self, id: &str) {
+        if let Some(safe) = safe_id(&Value::String(id.to_owned())) {
+            self.request_id.get_or_insert(safe);
+        }
+    }
+
+    pub(super) fn has_tools(&self) -> bool {
+        !self.tools.is_empty()
     }
 
     fn text(
@@ -243,17 +335,28 @@ impl Reply {
         }
         usage(&mut self.input, &value["usage"]["prompt_tokens"]);
         usage(&mut self.output, &value["usage"]["completion_tokens"]);
-        let choices = value["choices"]
-            .as_array()
-            .ok_or_else(|| bad_response("missing stream choices"))?;
+        let choices = match value.get("choices") {
+            Some(Value::Array(choices)) => choices.as_slice(),
+            Some(Value::Null) | None if value.get("usage").is_some_and(Value::is_object) => &[],
+            _ => return Err(bad_response("missing stream choices")),
+        };
         if choices.len() > 1 {
             return Err(bad_response("expected one stream choice"));
         }
         if let Some(choice) = choices.first() {
-            if self.finish.is_some() {
+            let delta = &choice["delta"];
+            if let Some(existing) = &self.finish {
+                let empty_content = delta["content"].as_str().unwrap_or_default().is_empty();
+                let no_tools = delta["tool_calls"].as_array().is_none_or(Vec::is_empty);
+                let no_refusal = delta["refusal"].as_str().is_none_or(str::is_empty);
+                let same_finish = choice["finish_reason"]
+                    .as_str()
+                    .is_none_or(|reason| map_finish(reason, self.refused) == *existing);
+                if empty_content && no_tools && no_refusal && same_finish {
+                    return Ok(());
+                }
                 return Err(bad_response("choice after finish"));
             }
-            let delta = &choice["delta"];
             if let Some(text) = delta["content"].as_str() {
                 self.chat_text(text, events)?;
             }
@@ -280,14 +383,7 @@ impl Reply {
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
-                self.finish = Some(match reason {
-                    "stop" if self.refused => Finish::Refused,
-                    "stop" => Finish::Completed,
-                    "length" => Finish::TokenLimit,
-                    "content_filter" => Finish::Refused,
-                    "tool_calls" => Finish::ToolCalls,
-                    _ => Finish::ProviderStopped,
-                });
+                self.finish = Some(map_finish(reason, self.refused));
             }
         }
         Ok(())
@@ -389,6 +485,17 @@ impl Reply {
             });
         }
         Ok(normalized)
+    }
+}
+
+fn map_finish(reason: &str, refused: bool) -> Finish {
+    match reason {
+        "stop" if refused => Finish::Refused,
+        "stop" => Finish::Completed,
+        "length" => Finish::TokenLimit,
+        "content_filter" => Finish::Refused,
+        "tool_calls" => Finish::ToolCalls,
+        _ => Finish::ProviderStopped,
     }
 }
 

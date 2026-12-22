@@ -9,6 +9,7 @@ struct Args {
     socket_path: Option<PathBuf>,
     model_config: Option<PathBuf>,
     list_models: Option<String>,
+    discover_models: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -17,6 +18,7 @@ fn parse_args() -> Result<Args, String> {
     let mut socket_path = None;
     let mut model_config = None;
     let mut list_models = None;
+    let mut discover_models = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -41,9 +43,15 @@ fn parse_args() -> Result<Args, String> {
             "--list-models" => {
                 list_models = Some(args.next().ok_or("--list-models needs a connection ID")?);
             }
+            "--discover-models" => {
+                discover_models = Some(
+                    args.next()
+                        .ok_or("--discover-models needs a connection ID")?,
+                );
+            }
             "--help" | "-h" => {
                 println!(
-                    "tasselbot-runtime [--data-dir PATH] [--runtime-dir PATH] [--socket-path PATH] [--model-config PATH] [--list-models CONNECTION]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
+                    "tasselbot-runtime [--data-dir PATH] [--runtime-dir PATH] [--socket-path PATH] [--model-config PATH] [--list-models CONNECTION] [--discover-models CONNECTION]\n\nStarts the local TasselBot runtime and private Unix-domain IPC service."
                 );
                 std::process::exit(0);
             }
@@ -56,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
         socket_path,
         model_config,
         list_models,
+        discover_models,
     })
 }
 
@@ -80,6 +89,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "{}",
             serde_json::to_string_pretty(&model.discover(&connection).await?)?
+        );
+        return Ok(());
+    }
+    if let Some(connection) = args.discover_models {
+        let model = model.ok_or("--discover-models requires --model-config")?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&model.discover_catalog(&connection).await?)?
         );
         return Ok(());
     }

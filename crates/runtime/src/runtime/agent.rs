@@ -246,7 +246,7 @@ impl Runtime {
             deadline: now() + limits.duration_ms,
             markers,
             approach: None,
-            provider: self.model.capabilities().provider_id,
+            provider: self.current_model().capabilities().provider_id,
             phase: ModelPurpose::Plan,
             plan: vec![],
             verified: vec![],
@@ -291,7 +291,8 @@ impl Runtime {
         state: &mut State,
         objective: &ObjectiveRecord,
     ) -> Result<std::result::Result<Decision, ModelFailure>> {
-        let caps = self.model.capabilities();
+        let active_model = self.current_model();
+        let caps = active_model.capabilities();
         if caps.provider_id != state.provider {
             return Ok(Err(ModelFailure::Stop("configured provider changed")));
         }
@@ -313,9 +314,7 @@ impl Runtime {
         )?;
         let (cancel, cancelled) = watch::channel(false);
         let (events, mut stream) = mpsc::channel(16);
-        let mut response = self
-            .model
-            .invoke(request, ModelControl { cancelled, events });
+        let mut response = active_model.invoke(request, ModelControl { cancelled, events });
         let mut poll = tokio::time::interval(Duration::from_millis(20));
         let answer = loop {
             tokio::select! {
