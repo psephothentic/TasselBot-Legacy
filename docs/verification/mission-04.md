@@ -25,6 +25,7 @@ The baseline was `5096384db11f9afc23f797a6a4f4d642dce7acb2`, the merge commit fo
 
 | Measurement | Observation |
 | --- | --- |
+| Packaged app launch to a connected window | 752 ms in one cold launch, including accessibility observation |
 | Runtime process start to first successful health response | 108 ms in the final debug process fixture, 39.4 ms in the packaged live check |
 | Runtime recovery after forced process exit | 28 ms to successful health response in the process fixture |
 | Four-message transcript load | 0.760 ms over IPC in the process fixture |
@@ -35,7 +36,7 @@ The baseline was `5096384db11f9afc23f797a6a4f4d642dce7acb2`, the merge commit fo
 | Stop round trip | 3 ms to the persisted cancelled response in the process fixture |
 | Live free-only stream | 5.844 s to first persisted text while streaming, 10.210 s to completion. OpenRouter attributed 57 input and 759 output tokens to `nvidia/nemotron-3.5-super-vl:free`. |
 
-Native interaction times include accessibility tool overhead. The packaged live run used the previously authorized OpenRouter credential reference, an explicit free-only selection, and live zero-price verification. The loopback provider evidence uses deterministic fixture replies. No paid inference was used. An instrumented app-launch-to-first-frame timing and peak memory trace remain outstanding.
+Native interaction times include accessibility tool overhead. The packaged live run used the previously authorized OpenRouter credential reference, an explicit free-only selection, and live zero-price verification. The loopback provider evidence uses deterministic fixture replies. No paid inference was used. Peak memory and instrumented first-frame traces remain outstanding.
 
 ## Security and scope
 
