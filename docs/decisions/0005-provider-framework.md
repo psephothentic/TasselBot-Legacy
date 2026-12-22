@@ -19,7 +19,7 @@ TasselBot implements its production provider subsystem in `crates/runtime/src/mo
 - **Registry Persistence & Role Routing (`roles.rs`, `runtime.rs`)**:
   - `ModelRegistryManager` persists non-secret configuration (`models.json` with `0600` atomic write + symlink rejection) in `paths.data_dir`.
   - **Explicit model selection**: Adding a provider connection never activates inference; `sync_default_route` and `build_framework` require an explicit `roles.main` target.
-  - **Transactional IPC updates**: `UpsertModelConnection`, `DisconnectModelConnection`, and `SetModelRoleRouting` validate configuration first, snapshot previous registry/credential state, and roll back `CredentialStore`, `models.json`, and `active_model_override` on any failure so persisted and active states never disagree.
+  - **Recoverable IPC updates** persist a phase record for provider registry and credential changes. The runtime restores prior state for an unfinished update and reconciles the journal before reactivating routes. See [the Mission 04 recovery contract](0006-native-teammate-experience.md#ipc-and-recovery).
   - Role routing supports `main` + `main_fallbacks`, `approval` + `approval_fallbacks` (advisory-only `ApprovalAssessment { advisory_only: true }`), `image`, `video`, and `agent_overrides`.
   - Versioned IPC (`PROTOCOL_VERSION = 1`): `ListProviderInventory`, `ListModelConnections`, `UpsertModelConnection`, `DisconnectModelConnection`, `SetModelRoleRouting`, `GetModelRoleRouting`, `EvaluateApprovalAdvisory`.
 - **Media Generation (`media.rs`)**:

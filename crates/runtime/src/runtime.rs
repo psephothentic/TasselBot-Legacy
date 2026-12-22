@@ -184,6 +184,21 @@ impl Runtime {
         Ok(serde_json::to_value(registry.role_routing())?)
     }
 
+    async fn lock_model_credentials(
+        &self,
+        connection: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        if connection.is_empty() || connection.len() > 128 {
+            return Err(RuntimeError::InvalidRequest(
+                "Invalid model connection ID.".into(),
+            ));
+        }
+        let credentials = self.provider_registry()?.credential_store();
+        let lock = crate::model_framework::auth::credential_refresh_lock(&credentials, connection)
+            .map_err(|error| RuntimeError::Internal(error.to_string()))?;
+        Ok(lock.lock_owned().await)
+    }
+
     fn update_model_registry(
         &self,
         change: CredentialChange<'_>,
@@ -508,6 +523,11 @@ impl Runtime {
                     ));
                 }
                 let conn_id = conn.id.clone();
+                let _credential_guard = if api_key.is_some() {
+                    Some(self.lock_model_credentials(&conn_id).await?)
+                } else {
+                    None
+                };
                 let secret = api_key.as_ref().map(|key| {
                     crate::model_framework::auth::StoredCredential::ApiKey { key: key.clone() }
                 });
@@ -523,6 +543,7 @@ impl Runtime {
                 })
             }
             Request::DisconnectModelConnection { connection_id } => {
+                let _credential_guard = self.lock_model_credentials(connection_id).await?;
                 self.update_model_registry(CredentialChange::Delete(connection_id), |manager| {
                     manager.apply_disconnect_in_memory(connection_id)
                 })?;
@@ -552,6 +573,7 @@ impl Runtime {
                         "Enter an API key of up to 8192 bytes.".into(),
                     ));
                 }
+                let _credential_guard = self.lock_model_credentials(connection_id).await?;
                 let secret = crate::model_framework::auth::StoredCredential::ApiKey {
                     key: api_key.clone(),
                 };

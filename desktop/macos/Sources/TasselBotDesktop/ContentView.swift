@@ -25,14 +25,6 @@ struct ContentView: View {
                     ForEach(teammates.filter { !$0.archived }) { teammate in
                         teammateRow(teammate)
                     }
-                    Button {
-                        editing = true
-                    } label: {
-                        Label("New Teammate", systemImage: "plus")
-                    }
-                    .buttonStyle(.borderless)
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(!connected)
                 }
                 if teammates.contains(where: \.archived) {
                     Section("Archived") {
@@ -49,6 +41,20 @@ struct ContentView: View {
                 }
             }
             .listStyle(.sidebar)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Button {
+                    editing = true
+                } label: {
+                    Label("New Teammate", systemImage: "plus")
+                }
+                .buttonStyle(.borderless)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!connected)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.bar)
+            }
             .safeAreaInset(edge: .bottom) {
                 HStack {
                     Label(checking ? "Connecting" : connected ? "Runtime connected" : "Runtime disconnected",

@@ -533,7 +533,7 @@ async fn credentials_and_endpoint_configurations_fail_closed() {
     let remote = Connection {
         config: serde_json::from_value(a).unwrap(),
         endpoint: Endpoint::new("https://example.com", false).unwrap(),
-        refresh_lock: tokio::sync::Mutex::new(()),
+        refresh_lock: Arc::default(),
     };
     // A missing reference is checked before DNS or an HTTP request is made.
     assert!(matches!(
@@ -1582,12 +1582,13 @@ async fn concurrent_oauth_refresh_serializes_to_single_token_exchange() {
         "retries_per_target": 0
     }))
     .unwrap();
-    let framework = Arc::new(ModelFramework::from_json_with_store(&cfg, store).unwrap());
+    let first = ModelFramework::from_json_with_store(&cfg, store.clone()).unwrap();
+    let second = ModelFramework::from_json_with_store(&cfg, store).unwrap();
     let (r1, r2, r3, r4) = tokio::join!(
-        framework.complete(request()),
-        framework.complete(request()),
-        framework.complete(request()),
-        framework.complete(request()),
+        first.complete(request()),
+        second.complete(request()),
+        first.complete(request()),
+        second.complete(request()),
     );
     assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok());
     let captured = source.await.unwrap();

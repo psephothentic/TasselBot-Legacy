@@ -26,6 +26,7 @@ struct TasselBotApp: App {
         WindowGroup("TasselBot", id: mainWindowID) {
             MainWindow(appDelegate: appDelegate)
         }
+        .defaultSize(width: 1050, height: 680)
         .windowResizability(.contentMinSize)
     }
 }

@@ -126,8 +126,10 @@ struct ProviderSettingsView: View {
                 .textFieldStyle(.roundedBorder)
                 .padding(.horizontal, DesktopLayout.gap)
                 .padding(.top, DesktopLayout.gap)
-            List {
-                Section("Connections") {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: DesktopLayout.gap) {
+                    Text("Connections").font(.headline).accessibilityAddTraits(.isHeader)
+                    Divider()
                     if connections.isEmpty {
                         Text("No configured connections").foregroundStyle(.secondary)
                     }
@@ -147,8 +149,9 @@ struct ProviderSettingsView: View {
                         }
                         .disabled(working)
                     }
-                }
-                Section("Provider Inventory") {
+                    Text("Provider Inventory").font(.headline).accessibilityAddTraits(.isHeader)
+                        .padding(.top, DesktopLayout.gap)
+                    Divider()
                     ForEach(filteredProviders) { provider in
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -176,6 +179,7 @@ struct ProviderSettingsView: View {
                         .padding(.vertical, 4)
                     }
                 }
+                .padding(DesktopLayout.gap)
             }
         }
     }

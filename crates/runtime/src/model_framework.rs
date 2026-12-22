@@ -145,7 +145,7 @@ pub struct Config {
 struct Connection {
     config: ConnectionConfig,
     endpoint: Endpoint,
-    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Connection {
@@ -157,7 +157,9 @@ impl Connection {
             let now_ms = chrono::Utc::now().timestamp_millis();
             if cred.is_expired(now_ms) {
                 let _guard = self.refresh_lock.lock().await;
-                let latest = store.load(&self.config.id)?.unwrap_or(cred);
+                let latest = store
+                    .load(&self.config.id)?
+                    .ok_or(Error::AuthenticationRequired)?;
                 if !latest.is_expired(chrono::Utc::now().timestamp_millis()) {
                     return Ok(Some(latest));
                 }
@@ -421,12 +423,13 @@ impl ModelFramework {
                     return Err(invalid("invalid model card or reasoning effort"));
                 }
             }
+            let refresh_lock = auth::credential_refresh_lock(&credential_store, &config.id)?;
             connections.insert(
                 config.id.clone(),
                 Connection {
                     config,
                     endpoint,
-                    refresh_lock: tokio::sync::Mutex::new(()),
+                    refresh_lock,
                 },
             );
         }
