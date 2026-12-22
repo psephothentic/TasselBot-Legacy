@@ -211,7 +211,96 @@ impl ModelRegistryManager {
     }
 
     pub fn has_active_route(&self) -> bool {
-        !self.config.route.is_empty()
+        self.roles.main.is_some() && !self.config.route.is_empty()
+    }
+
+    pub fn snapshot(&self) -> (Config, RoleRoutingConfig) {
+        (self.config.clone(), self.roles.clone())
+    }
+
+    pub fn restore(&mut self, snapshot: (Config, RoleRoutingConfig)) {
+        self.config = snapshot.0;
+        self.roles = snapshot.1;
+    }
+
+    pub fn apply_upsert_in_memory(&mut self, conn: ConnectionConfig) -> Result<(), Error> {
+        self.validate_connection_entry(&conn)?;
+        if let Some(slot) = self.config.connections.iter_mut().find(|c| c.id == conn.id) {
+            *slot = conn;
+        } else {
+            self.config.connections.push(conn);
+        }
+        self.sync_default_route();
+        Ok(())
+    }
+
+    pub fn apply_disconnect_in_memory(&mut self, connection_id: &str) -> Result<(), Error> {
+        let before = self.config.connections.len();
+        self.config.connections.retain(|c| c.id != connection_id);
+        if self.config.connections.len() == before {
+            return Err(invalid("unknown model connection"));
+        }
+        if self
+            .roles
+            .main
+            .as_ref()
+            .is_some_and(|t| t.connection == connection_id)
+        {
+            self.roles.main = None;
+        }
+        self.roles
+            .main_fallbacks
+            .retain(|t| t.connection != connection_id);
+        if self
+            .roles
+            .approval
+            .as_ref()
+            .is_some_and(|t| t.connection == connection_id)
+        {
+            self.roles.approval = None;
+        }
+        self.roles
+            .approval_fallbacks
+            .retain(|t| t.connection != connection_id);
+        if self
+            .roles
+            .image
+            .as_ref()
+            .is_some_and(|t| t.connection == connection_id)
+        {
+            self.roles.image = None;
+        }
+        if self
+            .roles
+            .video
+            .as_ref()
+            .is_some_and(|t| t.connection == connection_id)
+        {
+            self.roles.video = None;
+        }
+        self.roles
+            .agent_overrides
+            .retain(|_, t| t.connection != connection_id);
+        self.sync_default_route();
+        Ok(())
+    }
+
+    pub fn apply_roles_in_memory(&mut self, roles: RoleRoutingConfig) -> Result<(), Error> {
+        for target in roles
+            .main
+            .iter()
+            .chain(roles.main_fallbacks.iter())
+            .chain(roles.approval.iter())
+            .chain(roles.approval_fallbacks.iter())
+            .chain(roles.image.iter())
+            .chain(roles.video.iter())
+            .chain(roles.agent_overrides.values())
+        {
+            self.validate_role_target(target)?;
+        }
+        self.roles = roles;
+        self.sync_default_route();
+        Ok(())
     }
 
     pub fn credential_store(&self) -> Arc<dyn CredentialStore> {
@@ -416,6 +505,11 @@ impl ModelRegistryManager {
     }
 
     pub fn build_framework(&self) -> Result<ModelFramework, Error> {
+        if self.roles.main.is_none() || self.config.route.is_empty() {
+            return Err(invalid(
+                "main model selection is required before activating inference",
+            ));
+        }
         let bytes = serde_json::to_vec(&self.config)
             .map_err(|_| invalid("failed to serialize model framework config"))?;
         ModelFramework::from_json_with_store(&bytes, Arc::clone(&self.credentials))
@@ -476,36 +570,28 @@ impl ModelRegistryManager {
     }
 
     fn sync_default_route(&mut self) {
-        let mut route = Vec::new();
-        if let Some(primary) = &self.roles.main {
-            route.push(Target {
-                connection: primary.connection.clone(),
-                model: primary.model.clone(),
-            });
-        }
+        let Some(primary) = &self.roles.main else {
+            self.config.route.clear();
+            return;
+        };
+        let mut route = vec![Target {
+            connection: primary.connection.clone(),
+            model: primary.model.clone(),
+        }];
         for fb in &self.roles.main_fallbacks {
             if route.len() >= 4 {
                 break;
+            }
+            if fb.connection == primary.connection && fb.model == primary.model {
+                continue;
             }
             route.push(Target {
                 connection: fb.connection.clone(),
                 model: fb.model.clone(),
             });
         }
-        if route.is_empty()
-            && let Some(conn) = self.config.connections.first()
-            && let Some(model) = conn.models.first()
-        {
-            route.push(Target {
-                connection: conn.id.clone(),
-                model: model.id.clone(),
-            });
-        }
-        if let Some(first) = route.first() {
-            let free_only = self.is_free_only_connection(&first.connection);
-            if free_only {
-                route.retain(|t| self.is_free_only_connection(&t.connection));
-            }
+        if self.is_free_only_connection(&primary.connection) {
+            route.retain(|t| self.is_free_only_connection(&t.connection));
         }
         self.config.route = route;
     }

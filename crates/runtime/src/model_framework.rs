@@ -37,6 +37,7 @@ const MAX_DISCOVERY: usize = 8 * 1024 * 1024;
 const MAX_DISCOVERY_PARSE_IDS: usize = 2048;
 const MAX_DISCOVERY_RESULTS: usize = 512;
 const IDLE: Duration = Duration::from_secs(15);
+const FREE_CATALOG_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_ENDPOINT_OPENAI: &str = "https://api.openai.com/v1";
 const DEFAULT_ENDPOINT_ANTHROPIC: &str = "https://api.anthropic.com/v1";
 
@@ -295,6 +296,7 @@ pub struct ModelFramework {
     retries: u8,
     caps: ModelCapabilities,
     credentials: Arc<dyn auth::CredentialStore>,
+    verified_free_cache: tokio::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
 }
 
 impl ModelFramework {
@@ -468,6 +470,7 @@ impl ModelFramework {
                 streaming_output: true,
             },
             credentials: credential_store,
+            verified_free_cache: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -574,6 +577,41 @@ impl ModelFramework {
         Ok(verified)
     }
 
+    /// Enforce bounded-freshness live catalog verification for `free_only` connections.
+    /// Refuses inference if trusted zero-cost pricing is missing, stale, or contradictory.
+    async fn ensure_free_model_verified(
+        &self,
+        connection_id: &str,
+        model_id: &str,
+    ) -> Result<(), Error> {
+        {
+            let cache = self.verified_free_cache.lock().await;
+            if let Some((verified_at, models)) = cache.get(connection_id)
+                && verified_at.elapsed() < FREE_CATALOG_TTL
+                && models.iter().any(|m| m == model_id)
+            {
+                return Ok(());
+            }
+        }
+        let verified = self.verify_free_models(connection_id).await?;
+        let contains = verified.iter().any(|m| m == model_id);
+        self.verified_free_cache
+            .lock()
+            .await
+            .insert(connection_id.to_owned(), (Instant::now(), verified));
+        if !contains {
+            return Err(invalid(
+                "free_only model is not present in verified zero-cost catalog",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn expire_free_cache_for_test(&self, connection_id: &str) {
+        self.verified_free_cache.lock().await.remove(connection_id);
+    }
+
     /// Low-level inference entry point for callers with typed tool definitions.
     /// Every call returned here is a proposal, never an executed action.
     pub async fn generate(
@@ -654,6 +692,18 @@ impl ModelFramework {
                 .find(|model| model.id == target.model)
                 .expect("validated route");
             let protocol = connection.config.protocol;
+            if connection.config.free_only {
+                let zero_price = card.price.as_ref().is_some_and(|p| {
+                    p.input_usd_micros_per_million == 0 && p.output_usd_micros_per_million == 0
+                });
+                if !card.id.ends_with(":free") || !zero_price {
+                    return Err(invalid(
+                        "free_only connection requires :free model and verified zero-cost pricing",
+                    ));
+                }
+                self.ensure_free_model_verified(&target.connection, &card.id)
+                    .await?;
+            }
             let output = request.max_output_tokens.min(card.output_tokens);
             let payload = wire::payload(
                 protocol,

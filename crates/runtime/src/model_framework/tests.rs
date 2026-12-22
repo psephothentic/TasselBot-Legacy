@@ -752,12 +752,21 @@ async fn openrouter_structured_outputs_sse_comments_and_usage_only_chunks() {
         "data: {\"id\":\"gen-1\",\"choices\":null,\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n",
         "data: [DONE]\n\n"
     );
+    let catalog_body = json!({
+        "data": [{"id": "vendor/model:free", "pricing": {"prompt": "0", "completion": "0"}}]
+    })
+    .to_string();
+    let catalog_reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        catalog_body.len(),
+        catalog_body
+    );
     let reply = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
         sse_body.len(),
         sse_body
     );
-    let (base, source) = server(vec![reply]).await;
+    let (base, source) = server(vec![catalog_reply, reply]).await;
     let framework = ModelFramework::from_json(
         &serde_json::to_vec(&json!({
             "connections": [{
@@ -794,8 +803,8 @@ async fn openrouter_structured_outputs_sse_comments_and_usage_only_chunks() {
     assert_eq!(response.usage, wire::counts(Some(12), Some(4)));
     assert_eq!(response.provider_request_id.as_deref(), Some("gen-1"));
     let captured = source.await.unwrap();
-    assert_eq!(captured.len(), 1);
-    let sent = &captured[0].1;
+    assert_eq!(captured.len(), 2);
+    let sent = &captured[1].1;
     assert_eq!(sent["response_format"]["type"], "json_schema");
     assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
     assert_eq!(sent["provider"]["require_parameters"], true);
@@ -1631,7 +1640,8 @@ async fn ipc_model_registry_crud_role_routing_and_advisory_approval() {
         panic!("expected ModelConnectionUpdated");
     };
     assert_eq!(connection_id, "ipc-conn");
-    assert!(reloaded);
+    // Adding a connection without explicit SetModelRoleRouting must NOT activate inference.
+    assert!(!reloaded);
 
     let IpcResponse::ModelConnections { connections, .. } =
         client.request(Request::ListModelConnections).await.unwrap()
@@ -1784,4 +1794,251 @@ async fn verify_free_models_cross_checks_live_catalog() {
     let verified = fw.verify_free_models("or-free").await.unwrap();
     assert_eq!(verified, vec!["vendor/free:free"]);
     source.await.unwrap();
+}
+
+#[test]
+fn adding_provider_does_not_activate_inference_without_explicit_main_role() {
+    let mut mgr =
+        roles::ModelRegistryManager::new(Arc::new(auth::InMemoryCredentialStore::default()));
+    let conn = serde_json::from_value::<ConnectionConfig>(json!({
+        "id": "explicit-test",
+        "protocol": "compatible",
+        "loopback": true,
+        "base_url": "http://127.0.0.1:11434/v1",
+        "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 512}]
+    }))
+    .unwrap();
+    mgr.add_connection(conn).unwrap();
+    assert!(!mgr.has_active_route());
+    assert!(matches!(
+        mgr.build_framework(),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn transactional_upsert_disconnect_and_role_routing_rollback_on_failures() {
+    use crate::{Runtime, RuntimePaths, client::IpcClient, ipc};
+    use auth::CredentialStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tasselbot_protocol::{Request, Response as IpcResponse};
+
+    struct FailingStore {
+        inner: auth::InMemoryCredentialStore,
+        fail_save: AtomicBool,
+        fail_delete: AtomicBool,
+    }
+    impl FailingStore {
+        fn new() -> Self {
+            Self {
+                inner: auth::InMemoryCredentialStore::default(),
+                fail_save: AtomicBool::new(false),
+                fail_delete: AtomicBool::new(false),
+            }
+        }
+    }
+    impl CredentialStore for FailingStore {
+        fn save(
+            &self,
+            connection_id: &str,
+            credential: &auth::StoredCredential,
+        ) -> Result<(), Error> {
+            if self.fail_save.load(Ordering::SeqCst) {
+                return Err(Error::Unavailable("injected store save failure".into()));
+            }
+            self.inner.save(connection_id, credential)
+        }
+        fn load(&self, connection_id: &str) -> Result<Option<auth::StoredCredential>, Error> {
+            self.inner.load(connection_id)
+        }
+        fn delete(&self, connection_id: &str) -> Result<(), Error> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(Error::Unavailable("injected store delete failure".into()));
+            }
+            self.inner.delete(connection_id)
+        }
+    }
+
+    let (base, _source) = server(vec![]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(
+        Some(temp.path().join("data")),
+        Some(temp.path().join("run/s")),
+    )
+    .unwrap();
+    let store = Arc::new(FailingStore::new());
+    let runtime =
+        Arc::new(Runtime::open_with_credential_store(paths.clone(), store.clone()).unwrap());
+    let task = tokio::spawn(ipc::serve(runtime));
+    let client = IpcClient::new(&paths);
+    timeout(Duration::from_secs(3), async {
+        while client.request(Request::Health).await.is_err() {
+            sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Invalid connection config must NOT persist credential.
+    let err = client
+        .request(Request::UpsertModelConnection {
+            connection: json!({
+                "id": "bad-conn",
+                "protocol": "compatible",
+                "loopback": false,
+                "base_url": "http://127.0.0.1:11434/v1",
+                "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 512}]
+            }),
+            api_key: Some("sk-must-not-be-saved".into()),
+        })
+        .await;
+    assert!(err.is_err());
+    assert_eq!(store.load("bad-conn").unwrap(), None);
+
+    // 2. CredentialStore save failure rolls back connection registry and models.json.
+    store.fail_save.store(true, Ordering::SeqCst);
+    let err = client
+        .request(Request::UpsertModelConnection {
+            connection: json!({
+                "id": "tx-conn",
+                "protocol": "compatible",
+                "loopback": true,
+                "use_credential_store": true,
+                "base_url": base,
+                "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 512}]
+            }),
+            api_key: Some("sk-tx-secret".into()),
+        })
+        .await;
+    assert!(err.is_err());
+    store.fail_save.store(false, Ordering::SeqCst);
+    let IpcResponse::ModelConnections { connections, .. } =
+        client.request(Request::ListModelConnections).await.unwrap()
+    else {
+        panic!("expected ModelConnections");
+    };
+    assert!(connections.as_array().unwrap().is_empty());
+
+    // 3. Valid upsert + SetModelRoleRouting succeeds.
+    client
+        .request(Request::UpsertModelConnection {
+            connection: json!({
+                "id": "tx-conn",
+                "protocol": "compatible",
+                "loopback": true,
+                "use_credential_store": true,
+                "base_url": base,
+                "models": [{"id": "wire/model", "context_tokens": 8192, "output_tokens": 512}]
+            }),
+            api_key: Some("sk-tx-v1".into()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::SetModelRoleRouting {
+            roles: json!({"main": {"connection": "tx-conn", "model": "wire/model"}}),
+        })
+        .await
+        .unwrap();
+
+    // 4. Invalid SetModelRoleRouting rolls back and keeps existing main route intact.
+    let err = client
+        .request(Request::SetModelRoleRouting {
+            roles: json!({"main": {"connection": "nonexistent", "model": "wire/model"}}),
+        })
+        .await;
+    assert!(err.is_err());
+    let IpcResponse::ModelRoleRouting { roles } =
+        client.request(Request::GetModelRoleRouting).await.unwrap()
+    else {
+        panic!("expected ModelRoleRouting");
+    };
+    assert_eq!(roles["main"]["connection"], "tx-conn");
+
+    // 5. Disconnect failure on CredentialStore::delete rolls back registry, roles, and models.json.
+    store.fail_delete.store(true, Ordering::SeqCst);
+    let err = client
+        .request(Request::DisconnectModelConnection {
+            connection_id: "tx-conn".into(),
+        })
+        .await;
+    assert!(err.is_err());
+    store.fail_delete.store(false, Ordering::SeqCst);
+    let IpcResponse::ModelConnections { connections, roles } =
+        client.request(Request::ListModelConnections).await.unwrap()
+    else {
+        panic!("expected ModelConnections");
+    };
+    assert_eq!(connections.as_array().unwrap().len(), 1);
+    assert_eq!(roles["main"]["connection"], "tx-conn");
+
+    client.request(Request::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn free_only_generation_refuses_stale_changed_or_unreachable_catalog() {
+    let free_cat = json!({
+        "data": [{"id": "vendor/free:free", "pricing": {"prompt": "0", "completion": "0"}}]
+    })
+    .to_string();
+    let paid_cat = json!({
+        "data": [{"id": "vendor/free:free", "pricing": {"prompt": "0.0001", "completion": "0.0002"}}]
+    })
+    .to_string();
+    let (base, source) = server(vec![
+        // 1st complete(): catalog verified + chat completion
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{free_cat}",
+            free_cat.len()
+        ),
+        success("free-ok-1"),
+        // 2nd complete() within TTL: uses cached verification, only chat completion
+        success("free-ok-2"),
+        // 3rd complete() after cache expiry: catalog changed to paid -> refused before chat!
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{paid_cat}",
+            paid_cat.len()
+        ),
+        // 4th complete() after cache expiry: catalog returns 503 -> refused before chat!
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n".to_string(),
+    ])
+    .await;
+    let cfg = serde_json::to_vec(&json!({
+        "connections": [{
+            "id": "or-free",
+            "provider": "openrouter",
+            "protocol": "compatible",
+            "loopback": true,
+            "free_only": true,
+            "base_url": base,
+            "models": [{
+                "id": "vendor/free:free",
+                "context_tokens": 8192,
+                "output_tokens": 512,
+                "price": {"input_usd_micros_per_million": 0, "output_usd_micros_per_million": 0}
+            }]
+        }],
+        "route": [{"connection": "or-free", "model": "vendor/free:free"}],
+        "retries_per_target": 0
+    }))
+    .unwrap();
+    let fw = ModelFramework::from_json(&cfg).unwrap();
+    assert_eq!(fw.complete(request()).await.unwrap().content, "free-ok-1");
+    assert_eq!(fw.complete(request()).await.unwrap().content, "free-ok-2");
+
+    fw.expire_free_cache_for_test("or-free").await;
+    assert!(matches!(
+        fw.complete(request()).await,
+        Err(Error::InvalidRequest(_))
+    ));
+
+    fw.expire_free_cache_for_test("or-free").await;
+    assert!(matches!(
+        fw.complete(request()).await,
+        Err(Error::Unavailable(_))
+    ));
+
+    let captured = source.await.unwrap();
+    assert_eq!(captured.len(), 5);
 }

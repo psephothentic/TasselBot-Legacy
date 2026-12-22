@@ -120,6 +120,17 @@ impl Runtime {
         &self.model_registry
     }
 
+    pub(crate) fn swap_active_model(
+        &self,
+        next: Option<Arc<dyn ModelProvider>>,
+    ) -> std::result::Result<(), crate::model_provider::ModelProviderError> {
+        let mut guard = self.active_model_override.write().map_err(|_| {
+            crate::model_provider::ModelProviderError::Unavailable("model lock poisoned".into())
+        })?;
+        *guard = next;
+        Ok(())
+    }
+
     pub fn reload_model_framework(
         &self,
     ) -> std::result::Result<(), crate::model_provider::ModelProviderError> {
@@ -131,11 +142,7 @@ impl Runtime {
         } else {
             None
         };
-        let mut guard = self.active_model_override.write().map_err(|_| {
-            crate::model_provider::ModelProviderError::Unavailable("model lock poisoned".into())
-        })?;
-        *guard = next;
-        Ok(())
+        self.swap_active_model(next)
     }
 
     pub(crate) fn current_model(&self) -> Arc<dyn ModelProvider> {
@@ -407,57 +414,105 @@ impl Runtime {
                     serde_json::from_value(connection.clone()).map_err(|e| {
                         RuntimeError::InvalidRequest(format!("invalid connection config: {e}"))
                     })?;
-                let conn_id = conn.id.clone();
+                if let Some(secret) = api_key
+                    && (secret.trim().is_empty() || secret.len() > 8192)
                 {
-                    let mut mgr = self.model_registry.lock().map_err(|_| {
-                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
-                    })?;
-                    if let Some(secret) = api_key {
-                        if secret.trim().is_empty() || secret.len() > 8192 {
-                            return Err(RuntimeError::InvalidRequest(
-                                "API key must be non-empty and at most 8192 bytes".into(),
-                            ));
-                        }
-                        mgr.credential_store()
-                            .save(
-                                &conn_id,
-                                &crate::model_framework::auth::StoredCredential::ApiKey {
-                                    key: secret.clone(),
-                                },
-                            )
-                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
-                    }
-                    let exists = mgr
-                        .list_connections()
-                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
-                        .iter()
-                        .any(|c| c.id == conn_id);
-                    if exists {
-                        mgr.update_connection(conn)
-                    } else {
-                        mgr.add_connection(conn)
-                    }
-                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                    return Err(RuntimeError::InvalidRequest(
+                        "API key must be non-empty and at most 8192 bytes".into(),
+                    ));
                 }
-                let reloaded = self
-                    .reload_model_framework()
-                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))
-                    .map(|_| true)?;
+                let conn_id = conn.id.clone();
+                let mut mgr = self.model_registry.lock().map_err(|_| {
+                    RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                })?;
+                let snapshot = mgr.snapshot();
+                let store = mgr.credential_store();
+                let prev_cred = store
+                    .load(&conn_id)
+                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                if let Err(e) = mgr.apply_upsert_in_memory(conn) {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                let candidate = if mgr.has_active_route() {
+                    match mgr.build_framework() {
+                        Ok(fw) => Some(Arc::new(fw) as Arc<dyn ModelProvider>),
+                        Err(e) => {
+                            mgr.restore(snapshot);
+                            return Err(RuntimeError::InvalidRequest(e.to_string()));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(secret) = api_key
+                    && let Err(e) = store.save(
+                        &conn_id,
+                        &crate::model_framework::auth::StoredCredential::ApiKey {
+                            key: secret.clone(),
+                        },
+                    )
+                {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                if let Err(e) = mgr.save() {
+                    restore_cred(store.as_ref(), &conn_id, prev_cred);
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                let reloaded = candidate.is_some();
+                if let Err(e) = self.swap_active_model(candidate) {
+                    restore_cred(store.as_ref(), &conn_id, prev_cred);
+                    mgr.restore(snapshot);
+                    let _ = mgr.save();
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
                 Ok(Response::ModelConnectionUpdated {
                     connection_id: conn_id,
                     reloaded,
                 })
             }
             Request::DisconnectModelConnection { connection_id } => {
-                {
-                    let mut mgr = self.model_registry.lock().map_err(|_| {
-                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
-                    })?;
-                    mgr.disconnect_connection(connection_id)
-                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
-                }
-                self.reload_model_framework()
+                let mut mgr = self.model_registry.lock().map_err(|_| {
+                    RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                })?;
+                let snapshot = mgr.snapshot();
+                let store = mgr.credential_store();
+                let prev_cred = store
+                    .load(connection_id)
                     .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                if let Err(e) = mgr.apply_disconnect_in_memory(connection_id) {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                let candidate = if mgr.has_active_route() {
+                    match mgr.build_framework() {
+                        Ok(fw) => Some(Arc::new(fw) as Arc<dyn ModelProvider>),
+                        Err(e) => {
+                            mgr.restore(snapshot);
+                            return Err(RuntimeError::InvalidRequest(e.to_string()));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(e) = mgr.save() {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                if let Err(e) = store.delete(connection_id) {
+                    restore_cred(store.as_ref(), connection_id, prev_cred);
+                    mgr.restore(snapshot);
+                    let _ = mgr.save();
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                if let Err(e) = self.swap_active_model(candidate) {
+                    restore_cred(store.as_ref(), connection_id, prev_cred);
+                    mgr.restore(snapshot);
+                    let _ = mgr.save();
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
                 Ok(Response::ModelConnectionDisconnected {
                     connection_id: connection_id.clone(),
                 })
@@ -467,17 +522,36 @@ impl Runtime {
                     serde_json::from_value(roles.clone()).map_err(|e| {
                         RuntimeError::InvalidRequest(format!("invalid role routing: {e}"))
                     })?;
-                let out = {
-                    let mut mgr = self.model_registry.lock().map_err(|_| {
-                        RuntimeError::InvalidRequest("model registry lock poisoned".into())
-                    })?;
-                    mgr.set_role_routing(parsed)
-                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
-                    serde_json::to_value(mgr.role_routing())
-                        .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?
+                let mut mgr = self.model_registry.lock().map_err(|_| {
+                    RuntimeError::InvalidRequest("model registry lock poisoned".into())
+                })?;
+                let snapshot = mgr.snapshot();
+                if let Err(e) = mgr.apply_roles_in_memory(parsed) {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                let candidate = if mgr.has_active_route() {
+                    match mgr.build_framework() {
+                        Ok(fw) => Some(Arc::new(fw) as Arc<dyn ModelProvider>),
+                        Err(e) => {
+                            mgr.restore(snapshot);
+                            return Err(RuntimeError::InvalidRequest(e.to_string()));
+                        }
+                    }
+                } else {
+                    None
                 };
-                self.reload_model_framework()
+                if let Err(e) = mgr.save() {
+                    mgr.restore(snapshot);
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
+                let out = serde_json::to_value(mgr.role_routing())
                     .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?;
+                if let Err(e) = self.swap_active_model(candidate) {
+                    mgr.restore(snapshot);
+                    let _ = mgr.save();
+                    return Err(RuntimeError::InvalidRequest(e.to_string()));
+                }
                 Ok(Response::ModelRoleRouting { roles: out })
             }
             Request::GetModelRoleRouting => {
@@ -871,6 +945,21 @@ fn permit_from_stored(stored: &crate::store::StoredDispatch) -> SignedPermit {
             expires_at: stored.permit_expires_at.clone(),
         },
         signature: stored.permit_signature.clone(),
+    }
+}
+
+fn restore_cred(
+    store: &dyn CredentialStore,
+    connection_id: &str,
+    previous: Option<crate::model_framework::auth::StoredCredential>,
+) {
+    match previous {
+        Some(cred) => {
+            let _ = store.save(connection_id, &cred);
+        }
+        None => {
+            let _ = store.delete(connection_id);
+        }
     }
 }
 

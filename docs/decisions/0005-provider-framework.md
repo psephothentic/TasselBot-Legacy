@@ -18,6 +18,8 @@ TasselBot implements its production provider subsystem in `crates/runtime/src/mo
   - All OAuth HTTP requests route through SSRF-safe `Endpoint::new` clients (HTTPS + `PublicDns` + no redirects + no ambient proxy; literal loopback only for tests).
 - **Registry Persistence & Role Routing (`roles.rs`, `runtime.rs`)**:
   - `ModelRegistryManager` persists non-secret configuration (`models.json` with `0600` atomic write + symlink rejection) in `paths.data_dir`.
+  - **Explicit model selection**: Adding a provider connection never activates inference; `sync_default_route` and `build_framework` require an explicit `roles.main` target.
+  - **Transactional IPC updates**: `UpsertModelConnection`, `DisconnectModelConnection`, and `SetModelRoleRouting` validate configuration first, snapshot previous registry/credential state, and roll back `CredentialStore`, `models.json`, and `active_model_override` on any failure so persisted and active states never disagree.
   - Role routing supports `main` + `main_fallbacks`, `approval` + `approval_fallbacks` (advisory-only `ApprovalAssessment { advisory_only: true }`), `image`, `video`, and `agent_overrides`.
   - Versioned IPC (`PROTOCOL_VERSION = 1`): `ListProviderInventory`, `ListModelConnections`, `UpsertModelConnection`, `DisconnectModelConnection`, `SetModelRoleRouting`, `GetModelRoleRouting`, `EvaluateApprovalAdvisory`.
 - **Media Generation (`media.rs`)**:
@@ -31,7 +33,7 @@ TasselBot implements its production provider subsystem in `crates/runtime/src/mo
 | Cross-provider credential reuse | `ModelFramework::from_json_with_store` binds each `credential_env` to a single origin; `MacOsKeychainStore` scopes items by `connection_id`. |
 | SSRF / DNS rebinding / redirects | `Endpoint::new` forbids redirects, ambient proxies, userinfo/query/fragment, and private/metadata/transition IPs via custom `PublicDns` resolver. |
 | OAuth endpoint manipulation | `oauth_client_for` enforces `Endpoint::new` HTTPS + `PublicDns` (loopback only for literal `127.0.0.1`/`::1`). |
-| Unexpected paid routing under `free_only` | `free_only: true` requires `:free` model ID, explicit `0/0` pricing metadata, provider `supports_free_only == true`, no mixed paid fallbacks, and optional live catalog cross-check (`verify_free_models`). |
+| Unexpected paid routing under `free_only` | `free_only: true` requires `:free` model ID, explicit `0/0` pricing metadata, provider `supports_free_only == true`, no mixed paid fallbacks, and enforceable bounded-freshness live catalog verification (`ensure_free_model_verified`, `FREE_CATALOG_TTL = 300s`) before inference. |
 | Malformed / oversized / stalled streams | 8 MiB discovery cap, 4 MiB SSE/EventStream cap, 256 KiB SSE line/event cap, 15s idle timeout, 120s overall deadline, strict terminal-event checks. |
 | External CLI policy bypass | `Protocol::LocalCli` (`claude-code`) is blocked at config load and execution (`Error::InvalidRequest`). |
 
