@@ -1,4 +1,4 @@
-use super::{Error, ModelCard, Protocol, bad_response, invalid};
+use super::{Error, ModelCard, Protocol, bad_response, invalid, protocols};
 use crate::model_provider::{
     ModelFinishReason as Finish, ModelMessage, ModelRole, ModelStreamEvent, ModelToolCall,
     ModelUsage, ToolDefinition,
@@ -16,6 +16,21 @@ pub(super) fn payload(
     schema: Option<&Value>,
     tools: &[ToolDefinition],
 ) -> Value {
+    match protocol {
+        Protocol::OpenaiResponses => {
+            return protocols::responses_payload(card, messages, output, schema, tools);
+        }
+        Protocol::GoogleGemini | Protocol::GoogleVertex => {
+            return protocols::gemini_payload(card, messages, output, schema, tools);
+        }
+        Protocol::AmazonBedrock => {
+            return protocols::bedrock_payload(messages, output, schema, tools);
+        }
+        Protocol::LocalCli => {
+            return json!({"model": card.id, "messages": messages});
+        }
+        _ => {}
+    }
     // TasselBot's existing tool turns are evidence summaries, with no wire
     // call identifier. Keep their origin explicit without inventing a tool turn.
     let mut history: Vec<(&str, String)> = Vec::new();
@@ -71,7 +86,7 @@ pub(super) fn payload(
                 value["output_config"] = json!({"effort":effort});
             }
         }
-        Protocol::Openai | Protocol::Compatible => {
+        Protocol::Openai | Protocol::Compatible | Protocol::AzureOpenai => {
             let field = if protocol == Protocol::Openai || card.max_completion_tokens {
                 "max_completion_tokens"
             } else {
@@ -113,18 +128,28 @@ pub(super) fn payload(
                 value["provider"] = Value::Object(provider);
             }
         }
+        Protocol::OpenaiResponses
+        | Protocol::GoogleGemini
+        | Protocol::GoogleVertex
+        | Protocol::AmazonBedrock
+        | Protocol::LocalCli => {}
     }
     if !tools.is_empty() {
         value["tools"] = json!(tools.iter().map(|tool| {
             match protocol {
                 Protocol::Anthropic => json!({"name":tool.name,"description":tool.description,"input_schema":tool.arguments}),
-                Protocol::Openai | Protocol::Compatible => {
+                Protocol::Openai | Protocol::Compatible | Protocol::AzureOpenai => {
                     let mut schema = tool.arguments.clone();
                     if protocol == Protocol::Compatible {
                         scrub(&mut schema);
                     }
                     json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":schema}})
                 }
+                Protocol::OpenaiResponses
+                | Protocol::GoogleGemini
+                | Protocol::GoogleVertex
+                | Protocol::AmazonBedrock
+                | Protocol::LocalCli => Value::Null,
             }
         }).collect::<Vec<_>>());
     }
@@ -198,6 +223,12 @@ impl Reply {
         if self.done {
             return Err(bad_response("event follows terminal marker"));
         }
+        if protocol == Protocol::OpenaiResponses {
+            return protocols::accept_responses_sse(self, data, events);
+        }
+        if matches!(protocol, Protocol::GoogleGemini | Protocol::GoogleVertex) {
+            return protocols::accept_gemini_sse(self, data, events);
+        }
         if data == "[DONE]" && protocol != Protocol::Anthropic {
             self.done = true;
             return Ok(());
@@ -212,6 +243,41 @@ impl Reply {
         } else {
             self.chat(&value, events)
         }
+    }
+
+    pub(super) fn push_text(
+        &mut self,
+        delta: &str,
+        events: Option<&mpsc::Sender<ModelStreamEvent>>,
+    ) -> Result<(), Error> {
+        self.text(delta, events)
+    }
+
+    pub(super) fn push_tool_delta(
+        &mut self,
+        index: u64,
+        id: &str,
+        name: &str,
+        args: &str,
+    ) -> Result<(), Error> {
+        if index >= 64 {
+            return Err(bad_response("invalid tool index"));
+        }
+        let tool = self.tools.entry(index).or_default();
+        append_limited(&mut tool.id, id, 256)?;
+        append_limited(&mut tool.name, name, 128)?;
+        append_limited(&mut tool.input, args, 64 * 1024)?;
+        Ok(())
+    }
+
+    pub(super) fn set_request_id(&mut self, id: &str) {
+        if let Some(safe) = safe_id(&Value::String(id.to_owned())) {
+            self.request_id.get_or_insert(safe);
+        }
+    }
+
+    pub(super) fn has_tools(&self) -> bool {
+        !self.tools.is_empty()
     }
 
     fn text(

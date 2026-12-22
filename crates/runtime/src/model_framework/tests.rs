@@ -84,7 +84,9 @@ async fn read_request(socket: &mut TcpStream) -> (String, Value) {
     }
     let header = String::from_utf8(received[..end].to_vec()).unwrap();
     let value = if length > 0 {
-        serde_json::from_slice(&received[end..end + length]).unwrap()
+        serde_json::from_slice(&received[end..end + length]).unwrap_or_else(|_| {
+            Value::String(String::from_utf8_lossy(&received[end..end + length]).into_owned())
+        })
     } else {
         Value::Null
     };
@@ -827,4 +829,373 @@ async fn sse_duplicate_terminal_usage_chunk_with_empty_delta_is_accepted() {
     assert_eq!(response.content, "ok");
     assert_eq!(response.usage, wire::counts(Some(10), Some(2)));
     source.await.unwrap();
+}
+
+#[test]
+fn provider_inventory_covers_all_required_providers_and_blocks_chatgpt_sub() {
+    let required = [
+        "openai-codex",
+        "anthropic",
+        "openai",
+        "openrouter",
+        "google",
+        "amazon-bedrock",
+        "ant-ling",
+        "azure",
+        "baseten",
+        "cerebras",
+        "cloudflare-ai-gateway",
+        "cloudflare-workers-ai",
+        "concentrate-ai",
+        "deepinfra",
+        "deepseek",
+        "fireworks",
+        "github-copilot",
+        "google-vertex",
+        "groq",
+        "huggingface",
+        "kimi-coding",
+        "meta",
+        "minimax",
+        "minimax-cn",
+        "mistral",
+        "moonshotai",
+        "moonshotai-cn",
+        "nvidia",
+        "ollama-cloud",
+        "openai-compatible",
+        "opencode-go",
+        "opencode",
+        "qwen-token-plan-individual",
+        "qwen-token-plan-individual-cn",
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "radius",
+        "together",
+        "vercel-ai-gateway",
+        "xai",
+        "xiaomi",
+        "xiaomi-token-plan-ams",
+        "xiaomi-token-plan-cn",
+        "xiaomi-token-plan-sgp",
+        "zai",
+        "zai-coding-cn",
+        "local",
+        "claude-code",
+        "digitalocean",
+    ];
+    let matrix = catalog::capability_matrix();
+    let mut ids = HashSet::new();
+    for entry in matrix {
+        assert!(ids.insert(entry.id), "duplicate provider {}", entry.id);
+    }
+    for id in required {
+        assert!(
+            catalog::lookup_provider(id).is_some(),
+            "missing required provider {id}"
+        );
+    }
+    let codex = catalog::lookup_provider("openai-codex").unwrap();
+    assert_eq!(codex.status, SupportStatus::UnsupportedOrBlocked);
+}
+
+#[tokio::test]
+async fn openai_responses_protocol_streams_text_and_usage() {
+    let sse_body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"ok\\\":true}\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":14,\"output_tokens\":5}}}\n\n"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    );
+    let (base, source) = server(vec![reply]).await;
+    let framework = registry(vec![connection("openai", "openai_responses", &base)], 0);
+    let resp = framework.complete(request()).await.unwrap();
+    assert_eq!(resp.content, "{\"ok\":true}");
+    assert_eq!(resp.usage, wire::counts(Some(14), Some(5)));
+    assert_eq!(resp.provider_request_id.as_deref(), Some("resp-1"));
+    let captured = source.await.unwrap();
+    assert!(captured[0].0.starts_with("POST /fixture/v1/responses "));
+}
+
+#[tokio::test]
+async fn google_gemini_protocol_streams_candidates_and_usage() {
+    let sse_body = concat!(
+        "data: {\"responseId\":\"gem-1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem-1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}\n\n"
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    );
+    let (base, source) = server(vec![reply]).await;
+    let framework = registry(vec![connection("google", "google_gemini", &base)], 0);
+    let resp = framework.complete(request()).await.unwrap();
+    assert_eq!(resp.content, "hello world");
+    assert_eq!(resp.usage, wire::counts(Some(9), Some(2)));
+    let captured = source.await.unwrap();
+    assert!(
+        captured[0]
+            .0
+            .starts_with("POST /fixture/v1/models/wire/model:streamGenerateContent?alt=sse ")
+    );
+}
+
+#[tokio::test]
+async fn amazon_bedrock_converse_stream_decodes_eventstream_and_sigv4() {
+    let mut frames = Vec::new();
+    frames.extend_from_slice(&protocols::encode_eventstream_frame(
+        "contentBlockDelta",
+        &json!({"contentBlockIndex":0,"delta":{"text":"bedrock-ok"}}),
+    ));
+    frames.extend_from_slice(&protocols::encode_eventstream_frame(
+        "messageStop",
+        &json!({"stopReason":"end_turn"}),
+    ));
+    frames.extend_from_slice(&protocols::encode_eventstream_frame(
+        "metadata",
+        &json!({"usage":{"inputTokens":11,"outputTokens":3}}),
+    ));
+    let mut reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\n\r\n",
+        frames.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(&frames);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (hdr, _) = read_request(&mut socket).await;
+        socket.write_all(&reply).await.unwrap();
+        hdr
+    });
+    // Test SigV4 signing deterministically on a Bedrock URL.
+    let url = reqwest::Url::parse(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude/converse-stream",
+    )
+    .unwrap();
+    let sig_headers = auth::sign_bedrock_request(
+        &Method::POST,
+        &url,
+        b"{}",
+        "AKIAEXAMPLE",
+        "secret-key",
+        Some("session-tok"),
+        "us-east-1",
+    )
+    .unwrap();
+    assert!(
+        sig_headers[AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/")
+    );
+    assert!(sig_headers.contains_key("x-amz-security-token"));
+
+    let framework = registry(vec![connection("bedrock", "amazon_bedrock", &base)], 0);
+    let resp = framework.complete(request()).await.unwrap();
+    assert_eq!(resp.content, "bedrock-ok");
+    assert_eq!(resp.usage, wire::counts(Some(11), Some(3)));
+    let hdr = task.await.unwrap();
+    assert!(hdr.starts_with("POST /model/wire/model/converse-stream "));
+}
+
+#[tokio::test]
+async fn azure_openai_sends_api_version_query_param() {
+    let (base, source) = server(vec![success("azure-ok")]).await;
+    let framework = registry(vec![connection("azure", "azure_openai", &base)], 0);
+    let resp = framework.complete(request()).await.unwrap();
+    assert_eq!(resp.content, "azure-ok");
+    let captured = source.await.unwrap();
+    assert!(
+        captured[0]
+            .0
+            .starts_with("POST /fixture/v1/chat/completions?api-version=2024-10-21 ")
+    );
+}
+
+#[tokio::test]
+async fn oauth_pkce_device_flow_and_credential_lifecycle() {
+    use auth::CredentialStore;
+    let store = auth::InMemoryCredentialStore::default();
+    let pkce = auth::start_pkce(
+        "https://openrouter.ai/auth",
+        None,
+        "http://127.0.0.1:8080/cb",
+        "",
+        "state123",
+        b"0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert!(pkce.authorize_url.contains("code_challenge_method=S256"));
+    let cred = auth::StoredCredential::OAuthToken {
+        access_token: "tok".into(),
+        refresh_token: Some("ref".into()),
+        expires_at_unix_ms: Some(1_000),
+        token_url: "https://example.com/token".into(),
+        client_id: None,
+    };
+    assert!(cred.is_expired(1_000));
+    store.save("conn1", &cred).unwrap();
+    assert_eq!(store.load("conn1").unwrap(), Some(cred));
+    store.delete("conn1").unwrap();
+    assert_eq!(store.load("conn1").unwrap(), None);
+
+    let d1 =
+        r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://example.com/dev"}"#;
+    let d2 = r#"{"error":"authorization_pending"}"#;
+    let d3 = r#"{"access_token":"gho_test","expires_in":3600}"#;
+    let (base, source) = server(vec![
+        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{d1}", d1.len()),
+        format!("HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{d2}", d2.len()),
+        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{d3}", d3.len()),
+    ])
+    .await;
+    let client = reqwest::Client::new();
+    let prompt = auth::start_device_code(&client, &format!("{base}device"), "cid", "read:user")
+        .await
+        .unwrap();
+    assert_eq!(prompt.user_code, "UC-1");
+    assert_eq!(
+        auth::poll_device_token(&client, &format!("{base}token"), "cid", "dc")
+            .await
+            .unwrap(),
+        auth::DevicePollStatus::Pending
+    );
+    assert!(matches!(
+        auth::poll_device_token(&client, &format!("{base}token"), "cid", "dc")
+            .await
+            .unwrap(),
+        auth::DevicePollStatus::Authorized(_)
+    ));
+    source.await.unwrap();
+}
+
+#[tokio::test]
+async fn media_providers_handle_images_and_video_polling() {
+    use media::MediaGenerationProvider;
+    let img_body = json!({"data":[{"b64_json":"aGVsbG8="}],"usage":{"cost":0.04}}).to_string();
+    let vid_create = json!({"id":"job_1","status":"pending","progress":0}).to_string();
+    let vid_poll =
+        json!({"id":"job_1","status":"completed","progress":100,"usage":{"cost":0.32}}).to_string();
+    let vid_bytes = b"MP4BYTES";
+    let (base, source) = server(vec![
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            img_body.len(),
+            img_body
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            vid_create.len(),
+            vid_create
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            vid_poll.len(),
+            vid_poll
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\ncontent-length: {}\r\n\r\n{}",
+            vid_bytes.len(),
+            std::str::from_utf8(vid_bytes).unwrap()
+        ),
+    ])
+    .await;
+    // Use an env var name that is safe for loopback test (Media provider reads env var).
+    unsafe { std::env::set_var("TASSELBOT_TEST_MEDIA_KEY", "test-key") };
+    let or =
+        media::OpenRouterMediaProvider::new(&base, true, "TASSELBOT_TEST_MEDIA_KEY", true, false)
+            .unwrap();
+    let img = or
+        .generate_image(media::ImageGenerationRequest {
+            model: "openai/gpt-image-2".into(),
+            prompt: "a tassel".into(),
+            size: None,
+            quality: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(img.bytes, b"hello");
+    assert_eq!(img.estimated_cost_usd_micros, Some(40_000));
+
+    let job = or
+        .generate_video(media::VideoGenerationRequest {
+            model: "google/veo-3.1-lite".into(),
+            prompt: "a tassel".into(),
+            seconds: Some(4),
+        })
+        .await
+        .unwrap();
+    assert_eq!(job.state, media::VideoJobState::Pending);
+    let done = or.poll_video("job_1").await.unwrap();
+    assert_eq!(done.state, media::VideoJobState::Completed);
+    assert_eq!(done.bytes.as_deref(), Some(vid_bytes.as_slice()));
+    assert_eq!(done.estimated_cost_usd_micros, Some(320_000));
+    source.await.unwrap();
+}
+
+#[test]
+fn role_routing_crud_advisory_approval_and_free_only_isolation() {
+    let mut mgr =
+        roles::ModelRegistryManager::new(Box::new(auth::InMemoryCredentialStore::default()));
+    let free_conn = serde_json::from_value::<ConnectionConfig>(json!({
+        "id": "or-free",
+        "provider": "openrouter",
+        "protocol": "compatible",
+        "loopback": true,
+        "free_only": true,
+        "base_url": "http://127.0.0.1:11434/v1",
+        "models": [{"id": "vendor/free:free", "context_tokens": 8192, "output_tokens": 512}]
+    }))
+    .unwrap();
+    let paid_conn = serde_json::from_value::<ConnectionConfig>(json!({
+        "id": "local-paid",
+        "protocol": "compatible",
+        "loopback": true,
+        "base_url": "http://127.0.0.1:11435/v1",
+        "models": [{"id": "vendor/paid", "context_tokens": 8192, "output_tokens": 512}]
+    }))
+    .unwrap();
+    mgr.add_connection(free_conn).unwrap();
+    mgr.add_connection(paid_conn).unwrap();
+    assert_eq!(mgr.list_connections().unwrap().len(), 2);
+
+    mgr.set_role_routing(roles::RoleRoutingConfig {
+        main: Some(roles::RoleTarget {
+            connection: "or-free".into(),
+            model: "vendor/free:free".into(),
+            reasoning_effort: None,
+        }),
+        main_fallbacks: vec![roles::RoleTarget {
+            connection: "local-paid".into(),
+            model: "vendor/paid".into(),
+            reasoning_effort: None,
+        }],
+        approval: Some(roles::RoleTarget {
+            connection: "or-free".into(),
+            model: "vendor/free:free".into(),
+            reasoning_effort: Some(Effort::Low),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    // Free-only isolation strips non-free_only fallback when primary is free_only.
+    let resolved = mgr
+        .resolve_role_route(roles::ModelRoleKind::Main, None)
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].connection, "or-free");
+
+    let assessment =
+        roles::ApprovalAssessment::advisory(roles::ApprovalRecommendation::LowRisk, "read-only");
+    assert!(assessment.advisory_only);
+
+    mgr.disconnect_connection("local-paid").unwrap();
+    assert_eq!(mgr.list_connections().unwrap().len(), 1);
 }

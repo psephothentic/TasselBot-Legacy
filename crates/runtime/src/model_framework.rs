@@ -8,7 +8,7 @@ use reqwest::{
     Method, Response,
     header::{AUTHORIZATION, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -20,9 +20,16 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 
+pub mod auth;
+pub mod catalog;
 mod endpoint;
+pub mod media;
+pub mod protocols;
+pub mod roles;
 mod sse;
 mod wire;
+
+pub use catalog::{Protocol, SupportStatus};
 
 const MAX_CONFIG: u64 = 256 * 1024;
 const MAX_DISCOVERY: usize = 8 * 1024 * 1024;
@@ -32,17 +39,9 @@ const IDLE: Duration = Duration::from_secs(15);
 const DEFAULT_ENDPOINT_OPENAI: &str = "https://api.openai.com/v1";
 const DEFAULT_ENDPOINT_ANTHROPIC: &str = "https://api.anthropic.com/v1";
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Protocol {
-    Openai,
-    Anthropic,
-    Compatible,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Effort {
+pub enum Effort {
     Minimal,
     Low,
     Medium,
@@ -51,45 +50,67 @@ enum Effort {
     Max,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Price {
-    input_usd_micros_per_million: u64,
-    output_usd_micros_per_million: u64,
+pub struct Price {
+    pub input_usd_micros_per_million: u64,
+    pub output_usd_micros_per_million: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ModelCard {
-    id: String,
-    context_tokens: u32,
-    output_tokens: u32,
+pub struct ModelCard {
+    pub id: String,
+    pub context_tokens: u32,
+    pub output_tokens: u32,
     #[serde(default)]
-    max_completion_tokens: bool,
+    pub max_completion_tokens: bool,
     #[serde(default)]
-    stream_usage: bool,
+    pub stream_usage: bool,
     #[serde(default)]
-    json_mode: bool,
+    pub json_mode: bool,
     #[serde(default)]
-    structured_outputs: bool,
+    pub structured_outputs: bool,
     #[serde(default)]
-    require_parameters: bool,
-    reasoning_effort: Option<Effort>,
-    price: Option<Price>,
+    pub require_parameters: bool,
+    pub reasoning_effort: Option<Effort>,
+    pub price: Option<Price>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ConnectionConfig {
-    id: String,
-    protocol: Protocol,
-    base_url: Option<String>,
+pub struct ConnectionConfig {
+    pub id: String,
     #[serde(default)]
-    loopback: bool,
+    pub provider: Option<String>,
+    pub protocol: Protocol,
+    pub base_url: Option<String>,
     #[serde(default)]
-    free_only: bool,
-    credential_env: Option<String>,
-    models: Vec<ModelCard>,
+    pub loopback: bool,
+    #[serde(default)]
+    pub free_only: bool,
+    pub credential_env: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub gateway_id: Option<String>,
+    #[serde(default)]
+    pub upstream_provider: Option<String>,
+    #[serde(default)]
+    pub resource_name: Option<String>,
+    #[serde(default)]
+    pub deployment_name: Option<String>,
+    #[serde(default)]
+    pub api_version: Option<String>,
+    #[serde(default)]
+    pub cli_binary: Option<String>,
+    #[serde(default)]
+    pub zero_data_retention: bool,
+    pub models: Vec<ModelCard>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
@@ -101,20 +122,20 @@ pub struct DiscoveredModel {
     pub supported_parameters: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    connection: String,
-    model: String,
+pub struct Target {
+    pub connection: String,
+    pub model: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    connections: Vec<ConnectionConfig>,
-    route: Vec<Target>,
+pub struct Config {
+    pub connections: Vec<ConnectionConfig>,
+    pub route: Vec<Target>,
     #[serde(default)]
-    retries_per_target: u8,
+    pub retries_per_target: u8,
 }
 
 struct Connection {
@@ -124,10 +145,12 @@ struct Connection {
 
 impl Connection {
     fn request(&self, method: Method, route: &str) -> Result<reqwest::RequestBuilder, Error> {
-        let mut request = self
-            .endpoint
-            .client
-            .request(method, self.endpoint.url(route));
+        let mut url = self.endpoint.url(route);
+        if self.config.protocol == Protocol::AzureOpenai {
+            let version = self.config.api_version.as_deref().unwrap_or("2024-10-21");
+            url.query_pairs_mut().append_pair("api-version", version);
+        }
+        let mut request = self.endpoint.client.request(method, url);
         if self.config.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
@@ -136,10 +159,11 @@ impl Connection {
             if secret.trim().is_empty() || secret.len() > 8192 {
                 return Err(Error::AuthenticationRequired);
             }
-            let (name, value) = if self.config.protocol == Protocol::Anthropic {
-                ("x-api-key", secret)
-            } else {
-                (AUTHORIZATION.as_str(), format!("Bearer {secret}"))
+            let (name, value) = match self.config.protocol {
+                Protocol::Anthropic => ("x-api-key", secret),
+                Protocol::GoogleGemini => ("x-goog-api-key", secret),
+                Protocol::AzureOpenai => ("api-key", secret),
+                _ => (AUTHORIZATION.as_str(), format!("Bearer {secret}")),
             };
             let mut header =
                 HeaderValue::try_from(value).map_err(|_| Error::AuthenticationRequired)?;
@@ -147,6 +171,35 @@ impl Connection {
             request = request.header(name, header);
         }
         Ok(request)
+    }
+
+    fn bedrock_request(&self, route: &str, body: &[u8]) -> Result<reqwest::RequestBuilder, Error> {
+        let url = self.endpoint.url(route);
+        let mut req = self.endpoint.client.request(Method::POST, url.clone());
+        if let Some(key_env) = self.config.credential_env.as_deref() {
+            let secret = std::env::var(key_env).map_err(|_| Error::AuthenticationRequired)?;
+            if secret.trim().is_empty() || secret.len() > 8192 {
+                return Err(Error::AuthenticationRequired);
+            }
+            if let Some((ak, rest)) = secret.split_once(':') {
+                let (sk, token) = match rest.split_once(':') {
+                    Some((s, t)) => (s, Some(t)),
+                    None => (rest, None),
+                };
+                let region = self.config.region.as_deref().unwrap_or("us-east-1");
+                let headers =
+                    auth::sign_bedrock_request(&Method::POST, &url, body, ak, sk, token, region)?;
+                req = req.headers(headers);
+            } else {
+                let mut header = HeaderValue::try_from(format!("Bearer {secret}"))
+                    .map_err(|_| Error::AuthenticationRequired)?;
+                header.set_sensitive(true);
+                req = req.header(AUTHORIZATION, header);
+            }
+        } else if !self.config.loopback {
+            return Err(Error::AuthenticationRequired);
+        }
+        Ok(req.body(body.to_vec()))
     }
 }
 
@@ -195,19 +248,8 @@ impl ModelFramework {
             {
                 return Err(invalid("invalid or duplicate model connection"));
             }
-            let base = match (config.protocol, config.base_url.as_deref(), config.loopback) {
-                (Protocol::Openai, None, false) => DEFAULT_ENDPOINT_OPENAI,
-                (Protocol::Anthropic, None, false) => DEFAULT_ENDPOINT_ANTHROPIC,
-                (Protocol::Compatible, Some(base), _) | (Protocol::Anthropic, Some(base), true) => {
-                    base
-                }
-                _ => {
-                    return Err(invalid(
-                        "use a compatible connection for custom remote URLs",
-                    ));
-                }
-            };
-            let endpoint = Endpoint::new(base, config.loopback)?;
+            let resolved_base = resolve_connection_base(&config)?;
+            let endpoint = Endpoint::new(&resolved_base, config.loopback)?;
             if let Some(key) = &config.credential_env {
                 let name = key.strip_prefix("TASSELBOT_MODEL_KEY_");
                 if !name.is_some_and(|name| {
@@ -216,7 +258,7 @@ impl ModelFramework {
                         && name
                             .bytes()
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-                }) || !endpoint.tls()
+                }) || (!endpoint.tls() && config.protocol != Protocol::LocalCli)
                 {
                     return Err(invalid(
                         "credential references require a dedicated model key and HTTPS",
@@ -231,7 +273,7 @@ impl ModelFramework {
                         "credential reference cannot be shared across origins",
                     ));
                 }
-            } else if !config.loopback {
+            } else if !config.loopback && config.protocol != Protocol::LocalCli {
                 return Err(invalid("remote connections require a credential reference"));
             }
             let mut ids = HashSet::new();
@@ -263,16 +305,25 @@ impl ModelFramework {
         let mut context = u32::MAX;
         let mut output = u32::MAX;
         let mut targets = HashSet::new();
+        let any_free_only = config.route.iter().any(|t| {
+            connections
+                .get(&t.connection)
+                .is_some_and(|c| c.config.free_only)
+        });
         for target in &config.route {
-            let card = connections
+            let connection = connections
                 .get(&target.connection)
-                .and_then(|connection| {
-                    connection
-                        .config
-                        .models
-                        .iter()
-                        .find(|m| m.id == target.model)
-                })
+                .ok_or_else(|| invalid("route target has no configured model card"))?;
+            if any_free_only && !connection.config.free_only {
+                return Err(invalid(
+                    "free_only route cannot fall back to paid connections",
+                ));
+            }
+            let card = connection
+                .config
+                .models
+                .iter()
+                .find(|m| m.id == target.model)
                 .ok_or_else(|| invalid("route target has no configured model card"))?;
             if !targets.insert((&target.connection, &target.model)) {
                 return Err(invalid("duplicate route target"));
@@ -471,20 +522,36 @@ impl ModelFramework {
             if payload.to_string().len() + output as usize > card.context_tokens as usize {
                 continue;
             }
-            let route = if protocol == Protocol::Anthropic {
-                "messages"
-            } else {
-                "chat/completions"
-            };
+            if protocol == Protocol::LocalCli {
+                let binary = connection.config.cli_binary.as_deref().unwrap_or("claude");
+                return protocols::run_local_cli(
+                    binary,
+                    &card.id,
+                    &target.connection,
+                    &request.request_id,
+                    &request.messages,
+                    request.response_schema.as_ref(),
+                    tools,
+                )
+                .await;
+            }
+            let route = protocols::route_suffix(protocol, &card.id);
             for retry in 0..=self.retries {
                 if tries >= 4 {
                     return Err(last);
                 }
                 tries += 1;
-                let result = connection
-                    .request(Method::POST, route)?
-                    .header("accept", "text/event-stream")
-                    .json(&payload)
+                let req_builder = if protocol == Protocol::AmazonBedrock {
+                    let body = serde_json::to_vec(&payload)
+                        .map_err(|_| invalid("invalid bedrock payload"))?;
+                    connection.bedrock_request(&route, &body)?
+                } else {
+                    connection
+                        .request(Method::POST, &route)?
+                        .header("accept", "text/event-stream")
+                        .json(&payload)
+                };
+                let result = req_builder
                     .send()
                     .await
                     .map_err(network)
@@ -589,6 +656,19 @@ async fn read_stream(
     protocol: Protocol,
     events: Option<&mpsc::Sender<ModelStreamEvent>>,
 ) -> Result<wire::Reply, Error> {
+    if protocol == Protocol::AmazonBedrock {
+        let mut reply = wire::Reply::default();
+        let mut decoder = protocols::BedrockEventStream::default();
+        while !reply.done {
+            let chunk = timeout(IDLE, response.chunk())
+                .await
+                .map_err(|_| bad_response("stream idle timeout"))?
+                .map_err(|_| bad_response("stream interrupted"))?
+                .ok_or_else(|| bad_response("stream ended before its terminal event"))?;
+            decoder.push(&chunk, &mut reply, events)?;
+        }
+        return Ok(reply);
+    }
     let media = response
         .headers()
         .get("content-type")
@@ -633,6 +713,117 @@ fn network(error: reqwest::Error) -> Error {
         Error::Timeout
     } else {
         Error::Unavailable("HTTP transport failed".into())
+    }
+}
+
+fn resolve_connection_base(config: &ConnectionConfig) -> Result<String, Error> {
+    if let Some(base) = config.base_url.as_deref() {
+        return Ok(base.to_owned());
+    }
+    if config.protocol == Protocol::LocalCli {
+        return Ok("http://127.0.0.1:11434/v1".to_owned());
+    }
+    if let Some(provider_id) = config.provider.as_deref() {
+        let desc = catalog::lookup_provider(provider_id)
+            .ok_or_else(|| invalid("unknown provider in inventory"))?;
+        if desc.status == SupportStatus::UnsupportedOrBlocked {
+            return Err(invalid(desc.status_note));
+        }
+        return match provider_id {
+            "google-vertex" => {
+                let project = config
+                    .project_id
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("google-vertex requires project_id"))?;
+                let region = config
+                    .region
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("google-vertex requires region"))?;
+                let host = if region == "global" {
+                    "https://aiplatform.googleapis.com/v1".to_owned()
+                } else {
+                    format!("https://{region}-aiplatform.googleapis.com/v1")
+                };
+                Ok(format!(
+                    "{host}/projects/{project}/locations/{region}/publishers/google"
+                ))
+            }
+            "amazon-bedrock" => {
+                let region = config
+                    .region
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .unwrap_or("us-east-1");
+                Ok(format!("https://bedrock-runtime.{region}.amazonaws.com"))
+            }
+            "azure" => {
+                let resource = config
+                    .resource_name
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("azure requires resource_name"))?;
+                if config.protocol == Protocol::OpenaiResponses {
+                    Ok(format!("https://{resource}.openai.azure.com/openai/v1"))
+                } else {
+                    let deployment = config
+                        .deployment_name
+                        .as_deref()
+                        .filter(|s| valid_id(s))
+                        .ok_or_else(|| invalid("azure requires deployment_name"))?;
+                    Ok(format!(
+                        "https://{resource}.openai.azure.com/openai/deployments/{deployment}"
+                    ))
+                }
+            }
+            "cloudflare-ai-gateway" => {
+                let account = config
+                    .account_id
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("cloudflare-ai-gateway requires account_id"))?;
+                let gateway = config
+                    .gateway_id
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("cloudflare-ai-gateway requires gateway_id"))?;
+                let upstream = config
+                    .upstream_provider
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .unwrap_or("compat");
+                Ok(format!(
+                    "https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/{upstream}"
+                ))
+            }
+            "cloudflare-workers-ai" => {
+                let account = config
+                    .account_id
+                    .as_deref()
+                    .filter(|s| valid_id(s))
+                    .ok_or_else(|| invalid("cloudflare-workers-ai requires account_id"))?;
+                Ok(format!(
+                    "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"
+                ))
+            }
+            "openrouter" if config.region.as_deref() == Some("us") => {
+                Ok("https://us.openrouter.ai/api/v1".to_owned())
+            }
+            _ => desc
+                .default_base_url
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| invalid("provider requires an explicit base_url")),
+        };
+    }
+    match (config.protocol, config.loopback) {
+        (Protocol::Openai | Protocol::OpenaiResponses, false) => {
+            Ok(DEFAULT_ENDPOINT_OPENAI.to_owned())
+        }
+        (Protocol::Anthropic, false) => Ok(DEFAULT_ENDPOINT_ANTHROPIC.to_owned()),
+        _ => Err(invalid(
+            "use a compatible connection for custom remote URLs",
+        )),
     }
 }
 
