@@ -9,11 +9,13 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+mod recovery;
+pub(crate) use recovery::CredentialChange;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +111,7 @@ pub struct ModelRegistryManager {
     roles: RoleRoutingConfig,
     credentials: Arc<dyn CredentialStore>,
     backing_path: Option<PathBuf>,
+    recovery_required: bool,
 }
 
 impl ModelRegistryManager {
@@ -122,6 +125,7 @@ impl ModelRegistryManager {
             roles: RoleRoutingConfig::default(),
             credentials,
             backing_path: None,
+            recovery_required: false,
         }
     }
 
@@ -131,6 +135,7 @@ impl ModelRegistryManager {
         {
             return Err(invalid("refusing symlink model settings file"));
         }
+        recovery::recover(path, credentials.as_ref())?;
         if !path.exists() {
             return Ok(Self {
                 config: Config {
@@ -141,6 +146,7 @@ impl ModelRegistryManager {
                 roles: RoleRoutingConfig::default(),
                 credentials,
                 backing_path: Some(path.to_path_buf()),
+                recovery_required: false,
             });
         }
         let file =
@@ -159,11 +165,12 @@ impl ModelRegistryManager {
             roles: persisted.roles,
             credentials,
             backing_path: Some(path.to_path_buf()),
+            recovery_required: false,
         };
         for conn in &mgr.config.connections {
             mgr.validate_connection_entry(conn)?;
         }
-        mgr.sync_default_route();
+        mgr.apply_roles_in_memory(mgr.roles.clone())?;
         Ok(mgr)
     }
 
@@ -175,39 +182,15 @@ impl ModelRegistryManager {
         let Some(path) = &self.backing_path else {
             return Ok(());
         };
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("model settings path has no parent"))?;
-        let temp = parent.join(format!(".models-{}.tmp", uuid::Uuid::new_v4()));
         let payload = serde_json::to_vec_pretty(&PersistedModelSettings {
             config: self.config.clone(),
             roles: self.roles.clone(),
         })
         .map_err(|_| invalid("failed to serialize model settings"))?;
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(|_| {
-                    Error::Unavailable("failed to create model settings temp file".into())
-                })?
-        };
-        #[cfg(not(unix))]
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|_| Error::Unavailable("failed to create model settings temp file".into()))?;
-        file.write_all(&payload)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| Error::Unavailable("failed to write model settings".into()))?;
-        std::fs::rename(&temp, path)
-            .map_err(|_| Error::Unavailable("failed to commit model settings".into()))?;
-        Ok(())
+        if payload.len() as u64 > MAX_CONFIG {
+            return Err(invalid("model settings exceed size limit"));
+        }
+        recovery::atomic_settings(path, &payload)
     }
 
     pub fn has_active_route(&self) -> bool {
@@ -226,12 +209,73 @@ impl ModelRegistryManager {
     pub fn apply_upsert_in_memory(&mut self, conn: ConnectionConfig) -> Result<(), Error> {
         self.validate_connection_entry(&conn)?;
         if let Some(slot) = self.config.connections.iter_mut().find(|c| c.id == conn.id) {
+            let mut old_transport = slot.clone();
+            let mut new_transport = conn.clone();
+            old_transport.models.clear();
+            new_transport.models.clear();
+            if serde_json::to_value(&old_transport).ok()
+                != serde_json::to_value(&new_transport).ok()
+            {
+                return Err(invalid(
+                    "disconnect before changing a connection’s transport or pricing policy",
+                ));
+            }
             *slot = conn;
         } else {
             self.config.connections.push(conn);
         }
-        self.sync_default_route();
+        if self.config.connections.len() > 32 {
+            return Err(invalid("at most 32 model connections may be configured"));
+        }
+        self.apply_roles_in_memory(self.roles.clone())
+    }
+
+    pub(crate) fn validate_credential_update(&self, id: &str) -> Result<(), Error> {
+        let entry = self
+            .config
+            .connections
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| invalid("unknown model connection"))?;
+        if !entry.use_credential_store || entry.credential_env.is_some() {
+            return Err(invalid(
+                "this connection does not use editable Keychain credentials",
+            ));
+        }
+        if let Some(provider) = entry.provider.as_deref().and_then(lookup_provider)
+            && !provider
+                .auth_methods
+                .contains(&super::catalog::AuthMethod::ApiKey)
+        {
+            return Err(invalid(
+                "the selected provider requires a different credential method",
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn apply_model_card(
+        &mut self,
+        id: &str,
+        card: super::ModelCard,
+    ) -> Result<(), Error> {
+        let mut connection = self
+            .config
+            .connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .ok_or_else(|| invalid("unknown model connection"))?
+            .clone();
+        if let Some(existing) = connection
+            .models
+            .iter_mut()
+            .find(|existing| existing.id == card.id)
+        {
+            *existing = card;
+        } else {
+            connection.models.push(card);
+        }
+        self.apply_upsert_in_memory(connection)
     }
 
     pub fn apply_disconnect_in_memory(&mut self, connection_id: &str) -> Result<(), Error> {
@@ -278,9 +322,6 @@ impl ModelRegistryManager {
         {
             self.roles.video = None;
         }
-        self.roles
-            .agent_overrides
-            .retain(|_, t| t.connection != connection_id);
         self.sync_default_route();
         Ok(())
     }
@@ -294,9 +335,20 @@ impl ModelRegistryManager {
             .chain(roles.approval_fallbacks.iter())
             .chain(roles.image.iter())
             .chain(roles.video.iter())
-            .chain(roles.agent_overrides.values())
         {
             self.validate_role_target(target)?;
+        }
+        if roles.main_fallbacks.len() > 3
+            || roles.approval_fallbacks.len() > 3
+            || roles.agent_overrides.len() > 512
+        {
+            return Err(invalid("model routing exceeds configured role limits"));
+        }
+        for (id, target) in &roles.agent_overrides {
+            // Keep a disconnected override visible until the operator selects a replacement.
+            if self.roles.agent_overrides.get(id) != Some(target) {
+                self.validate_role_target(target)?;
+            }
         }
         self.roles = roles;
         self.sync_default_route();
@@ -390,6 +442,7 @@ impl ModelRegistryManager {
     }
 
     pub fn list_connections(&self) -> Result<Vec<ConnectionSummary>, Error> {
+        self.ready()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut out = Vec::with_capacity(self.config.connections.len());
         for conn in &self.config.connections {
@@ -454,6 +507,7 @@ impl ModelRegistryManager {
         role: ModelRoleKind,
         agent_id: Option<&str>,
     ) -> Result<Vec<RoleTarget>, Error> {
+        self.ready()?;
         let mut route = Vec::new();
         match role {
             ModelRoleKind::Main => {
@@ -505,6 +559,7 @@ impl ModelRegistryManager {
     }
 
     pub fn build_framework(&self) -> Result<ModelFramework, Error> {
+        self.ready()?;
         if self.roles.main.is_none() || self.config.route.is_empty() {
             return Err(invalid(
                 "main model selection is required before activating inference",
@@ -515,6 +570,56 @@ impl ModelRegistryManager {
         ModelFramework::from_json_with_store(&bytes, Arc::clone(&self.credentials))
     }
 
+    pub(crate) fn framework_for_route(
+        &self,
+        route: &[RoleTarget],
+    ) -> Result<ModelFramework, Error> {
+        let mut config = self.config.clone();
+        config.route = route
+            .iter()
+            .take(4)
+            .map(|target| Target {
+                connection: target.connection.clone(),
+                model: target.model.clone(),
+            })
+            .collect();
+        for target in route.iter().take(4) {
+            self.validate_role_target(target)?;
+            if let Some(effort) = target.reasoning_effort
+                && let Some(card) = config
+                    .connections
+                    .iter_mut()
+                    .find(|conn| conn.id == target.connection)
+                    .and_then(|conn| conn.models.iter_mut().find(|card| card.id == target.model))
+            {
+                card.reasoning_effort = Some(effort);
+            }
+        }
+        let bytes =
+            serde_json::to_vec(&config).map_err(|_| invalid("invalid route configuration"))?;
+        ModelFramework::from_json_with_store(&bytes, Arc::clone(&self.credentials))
+    }
+
+    pub(crate) fn discovery_framework(&self, id: &str) -> Result<ModelFramework, Error> {
+        self.ready()?;
+        if !self
+            .config
+            .connections
+            .iter()
+            .any(|connection| connection.id == id)
+        {
+            return Err(invalid("unknown model connection"));
+        }
+        let config = Config {
+            connections: self.config.connections.clone(),
+            route: Vec::new(),
+            retries_per_target: 0,
+        };
+        let bytes =
+            serde_json::to_vec(&config).map_err(|_| invalid("invalid discovery configuration"))?;
+        ModelFramework::from_json_for_operation(&bytes, Arc::clone(&self.credentials), false)
+    }
+
     fn is_free_only_connection(&self, connection_id: &str) -> bool {
         self.config
             .connections
@@ -523,7 +628,7 @@ impl ModelRegistryManager {
             .is_some_and(|c| c.free_only)
     }
 
-    fn validate_role_target(&self, target: &RoleTarget) -> Result<(), Error> {
+    pub(crate) fn validate_role_target(&self, target: &RoleTarget) -> Result<(), Error> {
         let conn = self
             .config
             .connections
@@ -561,11 +666,9 @@ impl ModelRegistryManager {
                 .unwrap_or_default(),
             retries_per_target: 0,
         };
-        if !test_cfg.route.is_empty() {
-            let bytes =
-                serde_json::to_vec(&test_cfg).map_err(|_| invalid("invalid connection config"))?;
-            ModelFramework::from_json(&bytes)?;
-        }
+        let bytes =
+            serde_json::to_vec(&test_cfg).map_err(|_| invalid("invalid connection config"))?;
+        ModelFramework::from_json_for_operation(&bytes, Arc::clone(&self.credentials), false)?;
         Ok(())
     }
 

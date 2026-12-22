@@ -28,6 +28,7 @@ pub struct ModelMessage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPurpose {
+    Conversation,
     Plan,
     Act,
     Verify,
@@ -186,6 +187,10 @@ mod tests {
 /// The loop validates the final response, never an individual fragment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ModelStreamEvent {
+    RouteAccepted {
+        connection_id: String,
+        model_id: String,
+    },
     OutputDelta(String),
     ToolCall(ModelToolCall),
     Usage(ModelUsage),

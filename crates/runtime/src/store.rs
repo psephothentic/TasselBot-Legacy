@@ -11,7 +11,8 @@ use tasselbot_protocol::{
 use uuid::Uuid;
 
 mod agent;
-pub const DATABASE_SCHEMA_VERSION: u32 = 2;
+pub(crate) mod conversations;
+pub const DATABASE_SCHEMA_VERSION: u32 = 3;
 const DEFAULT_TOOL_BUDGET: i64 = 8;
 
 pub struct Store {
@@ -191,7 +192,10 @@ impl Store {
             if current == 0 {
                 transaction.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
             }
-            transaction.execute_batch(include_str!("../migrations/0002_agent.sql"))?;
+            if current < 2 {
+                transaction.execute_batch(include_str!("../migrations/0002_agent.sql"))?;
+            }
+            transaction.execute_batch(include_str!("../migrations/0003_teammates.sql"))?;
             transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
             transaction.commit()?;
         }
@@ -202,12 +206,28 @@ impl Store {
         &self,
         objective: NewObjective,
     ) -> Result<(ObjectiveRecord, RunRecord)> {
+        self.create_objective_linked(objective, None)
+    }
+
+    pub(crate) fn create_objective_linked(
+        &self,
+        objective: NewObjective,
+        conversation_id: Option<&str>,
+    ) -> Result<(ObjectiveRecord, RunRecord)> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         if let Some(existing) =
             fetch_objective_by_request_id(&transaction, &objective.client_request_id)?
         {
-            if existing.request != objective.request
+            let existing_link: Option<String> = transaction
+                .query_row(
+                    "SELECT conversation_id FROM conversation_objectives WHERE objective_id = ?1",
+                    [&existing.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing_link.as_deref() != conversation_id
+                || existing.request != objective.request
                 || existing.agent_id != objective.agent_id
                 || existing.success_conditions != objective.success_conditions
             {
@@ -219,6 +239,32 @@ impl Store {
                 .ok_or_else(|| RuntimeError::Internal("objective has no current run".into()))?;
             transaction.commit()?;
             return Ok((existing, run));
+        }
+
+        if let Some(id) = conversation_id {
+            let conversation = conversations::conversation_on(&transaction, id)?;
+            let teammate = conversations::teammate_on(&transaction, &conversation.teammate_id)?;
+            if conversation.archived
+                || teammate.archived
+                || !teammate.profile.marker_enabled
+                || conversation.teammate_id != objective.agent_id
+            {
+                return Err(RuntimeError::PermissionRequired(
+                    "An active conversation with a marker-enabled teammate is required.".into(),
+                ));
+            }
+        }
+
+        if conversation_id.is_none()
+            && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM teammates WHERE id = ?1)",
+                [&objective.agent_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(RuntimeError::PermissionRequired(
+                "Teammate objectives must be created from a conversation.".into(),
+            ));
         }
 
         let now = now_string();
@@ -280,6 +326,12 @@ impl Store {
             "UPDATE runs SET checkpoint_id = ?2 WHERE id = ?1",
             params![run_id, checkpoint_id],
         )?;
+        if let Some(id) = conversation_id {
+            transaction.execute(
+                "INSERT INTO conversation_objectives(objective_id, conversation_id) VALUES (?1, ?2)",
+                params![objective_id, id],
+            )?;
+        }
         let created_objective = fetch_objective(&transaction, &objective_id)?
             .ok_or_else(|| RuntimeError::Internal("created objective could not be read".into()))?;
         let created_run = fetch_run(&transaction, &run_id)?

@@ -326,12 +326,20 @@ impl ModelFramework {
         bytes: &[u8],
         credential_store: Arc<dyn auth::CredentialStore>,
     ) -> Result<Self, Error> {
+        Self::from_json_for_operation(bytes, credential_store, true)
+    }
+
+    fn from_json_for_operation(
+        bytes: &[u8],
+        credential_store: Arc<dyn auth::CredentialStore>,
+        require_route: bool,
+    ) -> Result<Self, Error> {
         if bytes.len() as u64 > MAX_CONFIG {
             return Err(invalid("model configuration exceeds size limit"));
         }
         let config: Config =
             serde_json::from_slice(bytes).map_err(|_| invalid("invalid model configuration"))?;
-        if config.route.is_empty()
+        if (require_route && config.route.is_empty())
             || config.route.len() > 4
             || config.connections.len() > 32
             || config.retries_per_target > 1
@@ -761,6 +769,14 @@ impl ModelFramework {
                     Ok(response) => {
                         // No replay after accepted headers. An already billed or
                         // partially displayed stream cannot be safely replaced.
+                        publish(
+                            events,
+                            ModelStreamEvent::RouteAccepted {
+                                connection_id: target.connection.clone(),
+                                model_id: card.id.clone(),
+                            },
+                        )
+                        .await;
                         let mut reply = read_stream(response, protocol, events).await?;
                         let finish = reply
                             .finish
@@ -797,10 +813,10 @@ impl ModelFramework {
                             },
                         );
                         for call in &calls {
-                            wire::emit(events, ModelStreamEvent::ToolCall(call.clone()));
+                            publish(events, ModelStreamEvent::ToolCall(call.clone())).await;
                         }
-                        wire::emit(events, ModelStreamEvent::Usage(usage.clone()));
-                        wire::emit(events, ModelStreamEvent::Finished(finish.clone()));
+                        publish(events, ModelStreamEvent::Usage(usage.clone())).await;
+                        publish(events, ModelStreamEvent::Finished(finish.clone())).await;
                         return Ok(ModelResponse {
                             request_id: request.request_id.clone(),
                             provider_id: self.caps.provider_id.clone(),
@@ -863,7 +879,10 @@ async fn read_stream(
                 .map_err(|_| bad_response("stream idle timeout"))?
                 .map_err(|_| bad_response("stream interrupted"))?
                 .ok_or_else(|| bad_response("stream ended before its terminal event"))?;
-            decoder.push(&chunk, &mut reply, events)?;
+            let offset = reply.text.len();
+            let result = decoder.push(&chunk, &mut reply, None);
+            publish_text(events, &reply.text[offset..]).await;
+            result?;
         }
         return Ok(reply);
     }
@@ -887,9 +906,26 @@ async fn read_stream(
             .map_err(|_| bad_response("stream idle timeout"))?
             .map_err(|_| bad_response("stream interrupted"))?
             .ok_or_else(|| bad_response("stream ended before its terminal event"))?;
-        parser.push(&chunk, |event| reply.accept(protocol, event, events))?;
+        let offset = reply.text.len();
+        let result = parser.push(&chunk, |event| reply.accept(protocol, event, None));
+        publish_text(events, &reply.text[offset..]).await;
+        result?;
     }
     Ok(reply)
+}
+
+async fn publish_text(events: Option<&mpsc::Sender<ModelStreamEvent>>, text: &str) {
+    if events.is_some() && !text.is_empty() {
+        publish(events, ModelStreamEvent::OutputDelta(text.to_owned())).await;
+    }
+}
+
+async fn publish(events: Option<&mpsc::Sender<ModelStreamEvent>>, event: ModelStreamEvent) {
+    if let Some(events) = events {
+        // A closed receiver means the caller has stopped observing the stream.
+        // A full receiver applies backpressure so accepted text cannot be lost.
+        let _ = events.send(event).await;
+    }
 }
 
 fn check_status(response: &Response) -> Result<(), Error> {

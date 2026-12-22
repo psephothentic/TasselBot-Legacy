@@ -57,7 +57,32 @@ struct RuntimeClient {
         ).standardizedFileURL.path
     }
 
-    static func request(_ request: [String: Any]) throws -> [String: Any] {
+    static func call<T: Decodable>(
+        _ type: String, _ fields: [String: Any] = [:], as _: T.Type = T.self,
+        requestID: String = UUID().uuidString.lowercased()
+    ) async throws -> T {
+        var request: [String: Any] = ["type": type]
+        if !fields.isEmpty { request["data"] = fields }
+        let encoded = try JSONSerialization.data(withJSONObject: request)
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    guard let request = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+                        throw RuntimeClientError.malformedResponse
+                    }
+                    let response = try Self.request(request, id: requestID)
+                    let payload = try JSONSerialization.data(withJSONObject: response["data"] ?? [:])
+                    let decoder = JSONDecoder()
+                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+                    continuation.resume(returning: try decoder.decode(T.self, from: payload))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func request(_ request: [String: Any], id requestID: String) throws -> [String: Any] {
         let ipcDirectory = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
         let tokenURL = ipcDirectory.appending(path: "auth.token")
         guard let token = try? String(contentsOf: tokenURL, encoding: .utf8)
@@ -115,7 +140,6 @@ struct RuntimeClient {
             throw RuntimeClientError.systemCall("fcntl", errno)
         }
 
-        let requestID = UUID().uuidString.lowercased()
         let envelope: [String: Any] = [
             "protocol_version": protocolVersion,
             "request_id": requestID,
@@ -163,13 +187,14 @@ struct RuntimeClient {
               responseData.last == UInt8(0x0A),
               let envelope = try JSONSerialization.jsonObject(with: responseData) as? [String: Any],
               envelope["protocol_version"] as? Int == protocolVersion,
-              envelope["request_id"] as? String == requestID,
-              let response = envelope["response"] as? [String: Any] else {
-            if let envelope = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
-               let error = envelope["error"] as? [String: Any],
-               let message = error["message"] as? String {
-                throw RuntimeClientError.runtime(message)
-            }
+              envelope["request_id"] as? String == requestID else {
+            throw RuntimeClientError.malformedResponse
+        }
+        if let error = envelope["error"] as? [String: Any],
+           let message = error["message"] as? String {
+            throw RuntimeClientError.runtime(message)
+        }
+        guard let response = envelope["response"] as? [String: Any] else {
             throw RuntimeClientError.malformedResponse
         }
         return response
