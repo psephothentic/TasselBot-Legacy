@@ -4,10 +4,10 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 typealias ViewFocus<Value: Hashable> = SwiftUI.FocusState<Value>
 
 enum DesktopLayout {
-    static let inset: CGFloat = 24
-    static let gap: CGFloat = 12
-    static let corner: CGFloat = 10
-    static let readingWidth: CGFloat = 760
+    static let inset = DesignTokens.Spacing.large
+    static let gap = DesignTokens.Spacing.medium
+    static let corner = DesignTokens.Radius.surface
+    static let readingWidth = DesignTokens.Layout.readingWidth
 }
 
 struct ContentView: View {
@@ -23,91 +23,26 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $destination) {
-                Section("Teammates") {
-                    ForEach(teammates.filter { !$0.archived }) { teammate in
-                        teammateRow(teammate)
-                    }
-                }
-                if teammates.contains(where: \.archived) {
-                    Section("Archived") {
-                        ForEach(teammates.filter(\.archived)) { teammate in
-                            teammateRow(teammate)
-                        }
-                    }
-                }
-                Section {
-                    Label("Activity", systemImage: "list.bullet.rectangle")
-                        .tag(WorkspaceDestination.activity)
-                    Label("Settings", systemImage: "gearshape")
-                        .tag(WorkspaceDestination.settings)
-                }
-            }
-            .listStyle(.sidebar)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                Button {
-                    editing = true
-                } label: {
-                    Label("New Teammate", systemImage: "plus")
-                }
-                .buttonStyle(.borderless)
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(!connected)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(.bar)
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack {
-                    Label(checking ? "Connecting" : connected ? "Runtime connected" : "Runtime disconnected",
-                          systemImage: connected ? "checkmark.circle" : "circle.dotted")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        Task { await refresh(explicit: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Refresh runtime")
-                    .keyboardShortcut("r", modifiers: .command)
-                }
-                .padding(12)
-                .background(.bar)
-            }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
+            WorkspaceSidebar(
+                teammates: teammates,
+                destination: $destination,
+                connected: connected,
+                checking: checking,
+                onNewTeammate: { editing = true },
+                onRefresh: { Task { await refresh(explicit: true) } }
+            )
         } detail: {
             VStack(spacing: 0) {
                 if let problem {
                     IssueBanner(message: problem) { Task { await refresh(explicit: true) } }
                 }
-                switch destination {
-                case .activity:
-                    ActivityView(teammates: teammates)
-                case .settings:
-                    ProviderSettingsView()
-                case let .teammate(id):
-                    if let teammate = teammates.first(where: { $0.id == id }) {
-                        TeammateWorkspace(teammate: teammate, sync: sync) { await refresh(explicit: true) }
-                            .id(id)
-                    }
-                case nil:
-                    if checking {
-                        ProgressView("Connecting to TasselBot")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        EmptyPane(
-                            title: teammates.isEmpty ? "Create a teammate" : "Choose a teammate",
-                            icon: "person.crop.circle",
-                            detail: teammates.isEmpty ? "Give your teammate a role, then start a conversation." : "Select a teammate in the sidebar to open their conversations."
-                        )
-                    }
-                }
+                detailContent
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(DesignTokens.Surface.canvas)
         }
+        .navigationSplitViewStyle(.balanced)
+        .background(DesignTokens.Surface.canvas)
         .sheet(isPresented: $editing) {
             TeammateEditor(teammate: nil) { saved in
                 editing = false
@@ -126,18 +61,33 @@ struct ContentView: View {
         }
     }
 
-    private func teammateRow(_ teammate: Teammate) -> some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(teammate.profile.name).lineLimit(1)
-                if teammate.generating || teammate.activeObjectives > 0 {
-                    Text(teammate.status).font(.caption2).foregroundStyle(.secondary)
-                }
+    @ViewBuilder
+    private var detailContent: some View {
+        switch destination {
+        case .activity:
+            ActivityView(teammates: teammates)
+        case .settings:
+            ProviderSettingsView()
+        case let .teammate(id):
+            if let teammate = teammates.first(where: { $0.id == id }) {
+                TeammateWorkspace(teammate: teammate, sync: sync) { await refresh(explicit: true) }
+                    .id(id)
+            } else {
+                EmptyPane(title: "Choose a teammate", icon: "person.crop.circle",
+                          detail: "Select a teammate in the sidebar to open their conversations.")
             }
-        } icon: {
-            Image(systemName: teammate.profile.avatar)
+        case nil:
+            if checking {
+                ProgressView("Connecting to TasselBot")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                EmptyPane(
+                    title: teammates.isEmpty ? "Create a teammate" : "Choose a teammate",
+                    icon: "person.crop.circle",
+                    detail: teammates.isEmpty ? "Give your teammate a role, then start a conversation." : "Select a teammate in the sidebar to open their conversations."
+                )
+            }
         }
-        .tag(WorkspaceDestination.teammate(teammate.id))
     }
 
     @MainActor
@@ -170,7 +120,6 @@ struct ContentView: View {
         }
         checking = false
     }
-
 }
 
 struct EmptyPane: View {
@@ -179,15 +128,20 @@ struct EmptyPane: View {
     let detail: String
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: DesignTokens.Spacing.small) {
             Image(systemName: icon)
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 26, weight: .regular))
+                .foregroundStyle(DesignTokens.Foreground.secondary)
                 .accessibilityHidden(true)
-            Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            Text(detail).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(title)
+                .font(DesignTokens.Typography.paneTitle)
+                .accessibilityAddTraits(.isHeader)
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(DesignTokens.Foreground.secondary)
+                .multilineTextAlignment(.center)
         }
-        .padding(DesktopLayout.inset)
+        .padding(DesignTokens.Spacing.large)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -197,15 +151,17 @@ struct IssueBanner: View {
     var retry: (() -> Void)?
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Label(message, systemImage: "exclamationmark.circle").font(.callout)
-            Spacer()
+        HStack(spacing: DesignTokens.Spacing.small) {
+            Label(message, systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(DesignTokens.Foreground.primary)
+            Spacer(minLength: DesignTokens.Spacing.small)
             if let retry {
                 Button("Retry", action: retry)
             }
         }
-        .padding(.horizontal, DesktopLayout.inset)
-        .padding(.vertical, 9)
-        .background(.quaternary)
+        .padding(.horizontal, DesignTokens.Spacing.regular)
+        .padding(.vertical, DesignTokens.Spacing.small)
+        .background(DesignTokens.Surface.controlGroup)
     }
 }

@@ -8,7 +8,8 @@ struct TeammateWorkspace: View {
     @ViewState private var selectedOutsidePage: Conversation?
     @ViewState private var loadingMore = false
     @ViewState private var selected: String?
-    @ViewState private var editing = false
+    @ViewState private var inspectorOpen = false
+    @ViewState private var objectiveConversation: Conversation?
     @ViewState private var renaming = false
     @ViewState private var renameTarget: Conversation?
     @ViewState private var title = ""
@@ -16,87 +17,53 @@ struct TeammateWorkspace: View {
     @ViewState private var busy = false
 
     var body: some View {
-        HSplitView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text("Conversations").font(.headline).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button {
-                        Task { await create() }
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("New conversation")
-                    .keyboardShortcut("n", modifiers: .command)
-                    .disabled(teammate.archived || busy || !directoryAvailable)
-                }
-                .padding(12)
-                List(selection: $selected) {
-                    if let selectedOutsidePage, selectedOutsidePage.id == selected,
-                       !directory.rows.contains(where: { $0.id == selectedOutsidePage.id }) {
-                        conversationRow(selectedOutsidePage)
-                    }
-                    ForEach(directory.rows) { conversationRow($0) }
-                }
-                .listStyle(.sidebar)
-                if directory.cursor != nil {
-                    Button("Load More Conversations") { Task { await loadMore() } }
-                        .buttonStyle(.borderless)
-                        .disabled(loadingMore || !directoryAvailable)
-                        .padding(8)
-                }
-            }
-            .frame(minWidth: 155, idealWidth: 185, maxWidth: 215)
-
+        HStack(spacing: 0) {
             VStack(spacing: 0) {
-                HStack(spacing: DesktopLayout.gap) {
-                    Image(systemName: teammate.profile.avatar)
-                        .font(.title2)
-                        .frame(width: 36, height: 36)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: DesktopLayout.corner))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(teammate.profile.name).font(.headline).accessibilityAddTraits(.isHeader)
-                        Text(teammate.profile.role.isEmpty ? teammate.status : teammate.profile.role)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        editing = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .help("Teammate settings")
-                    .accessibilityLabel("Teammate settings")
-                    .disabled(teammate.archived)
-
-                }
-                .padding(.horizontal, DesktopLayout.inset)
-                .padding(.vertical, 12)
-                Divider()
+                toolbar
+                Rectangle()
+                    .fill(DesignTokens.Border.separator)
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
                 if let error { IssueBanner(message: error) { Task { await load(preservePages: false) } } }
                 if let conversation = current {
-                    ConversationView(conversation: conversation, teammate: teammate, sync: sync) { record in
-                        title = record.title
-                        renameTarget = record
-                        renaming = true
-                    } archive: { record in
-                        Task { await update(record, type: "archive_conversation") }
-                    }
-                    .id(conversation.id)
+                    ConversationView(conversation: conversation, teammate: teammate, sync: sync)
+                        .id(conversation.id)
                 } else {
-                    EmptyPane(title: "Start a conversation", icon: "bubble",
-                              detail: teammate.archived ? "Archived conversations appear in the list." : "Use New Conversation to send your first message.")
+                    EmptyPane(
+                        title: "Start a conversation",
+                        icon: "bubble",
+                        detail: teammate.archived
+                            ? "Archived conversations appear in the conversation menu."
+                            : "Choose a conversation or create one to begin."
+                    )
                 }
             }
-            .frame(minWidth: 320)
-        }
-        .sheet(isPresented: $editing) {
-            TeammateEditor(teammate: teammate) { _ in
-                editing = false
-                Task { await refresh() }
+            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+            .background(DesignTokens.Surface.canvas)
+
+            if inspectorOpen {
+                Rectangle()
+                    .fill(DesignTokens.Border.separator)
+                    .frame(width: 0.5)
+                    .accessibilityHidden(true)
+                TeammateEditor(
+                    teammate: teammate,
+                    embedded: true,
+                    onClose: { inspectorOpen = false }
+                ) { _ in
+                    Task { await refresh() }
+                }
+                .frame(minWidth: DesignTokens.Layout.inspectorMinimumWidth,
+                       idealWidth: DesignTokens.Layout.inspectorIdealWidth,
+                       maxWidth: DesignTokens.Layout.inspectorMaximumWidth,
+                       maxHeight: .infinity)
+                .background(DesignTokens.Surface.sidebar)
+                .accessibilityIdentifier("workspace.teammateInspector")
             }
+        }
+        .background(DesignTokens.Surface.canvas)
+        .sheet(item: $objectiveConversation) { conversation in
+            MarkerObjectiveEditor(conversation: conversation)
         }
         .alert("Rename Conversation", isPresented: $renaming) {
             TextField("Conversation name", text: $title)
@@ -114,6 +81,77 @@ struct TeammateWorkspace: View {
         }
     }
 
+    private var toolbar: some View {
+        HStack(spacing: DesignTokens.Spacing.small) {
+            WorkspaceAvatar(symbol: teammate.profile.avatar, size: 34)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(teammate.profile.name)
+                    .font(DesignTokens.Typography.paneTitle)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                WorkspaceConversationSwitcher(
+                    selected: current,
+                    conversations: directory.rows,
+                    selectedOutsidePage: selectedOutsidePage,
+                    canCreate: directoryAvailable && !teammate.archived && !busy,
+                    canLoadMore: directory.cursor != nil && directoryAvailable,
+                    loadingMore: loadingMore,
+                    onSelect: { conversation in
+                        selected = conversation.id
+                        selectedOutsidePage = directory.rows.contains(where: { $0.id == conversation.id })
+                            ? nil
+                            : conversation
+                    },
+                    onCreate: { Task { await create() } },
+                    onLoadMore: { Task { await loadMore() } }
+                )
+            }
+            Spacer(minLength: DesignTokens.Spacing.small)
+
+            WorkspaceToolbarButton(
+                symbol: "square.and.pencil",
+                label: "New conversation",
+                disabled: teammate.archived || busy || !directoryAvailable,
+                shortcut: "n",
+                modifiers: .command
+            ) {
+                Task { await create() }
+            }
+
+            if let conversation = current, teammate.profile.markerEnabled, !teammate.archived {
+                WorkspaceToolbarButton(symbol: "flag", label: "New marker objective") {
+                    objectiveConversation = conversation
+                }
+            }
+
+            if let conversation = current,
+               directoryAvailable,
+               !conversation.archived,
+               !teammate.archived {
+                WorkspaceActionMenu(label: "Conversation actions") {
+                    Button("Rename Conversation") {
+                        title = conversation.title
+                        renameTarget = conversation
+                        renaming = true
+                    }
+                    Button("Archive Conversation", role: .destructive) {
+                        Task { await update(conversation, type: "archive_conversation") }
+                    }
+                }
+            }
+
+            WorkspaceToolbarButton(
+                symbol: "slider.horizontal.3",
+                label: "Teammate settings",
+                active: inspectorOpen
+            ) {
+                inspectorOpen.toggle()
+            }
+        }
+        .padding(.horizontal, DesktopLayout.inset)
+        .frame(height: 54)
+    }
+
     private var directoryAvailable: Bool {
         sync.runtimeID != nil && directory.authority == sync.authority
     }
@@ -121,13 +159,6 @@ struct TeammateWorkspace: View {
     private var current: Conversation? {
         directory.rows.first { $0.id == selected }
             ?? selectedOutsidePage.flatMap { $0.id == selected ? $0 : nil }
-    }
-
-    private func conversationRow(_ conversation: Conversation) -> some View {
-        Label(conversation.title, systemImage: conversation.archived ? "archivebox" : "bubble")
-            .lineLimit(2)
-            .accessibilityValue(conversation.archived ? "Archived" : "")
-            .tag(conversation.id)
     }
 
     @MainActor
@@ -231,8 +262,6 @@ struct ConversationView: View {
     let conversation: Conversation
     let teammate: Teammate
     let sync: WorkspaceSync
-    let rename: (Conversation) -> Void
-    let archive: (Conversation) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewFocus private var composerFocused: Bool
     @ViewState private var window = TranscriptWindow()
@@ -246,34 +275,9 @@ struct ConversationView: View {
     @ViewState private var pinnedToBottom = true
     @ViewState private var historyRestore: HistoryRestore?
     @ViewState private var scrollRequest = 0
-    @ViewState private var objective = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text((window.conversation ?? conversation).title)
-                    .font(.subheadline.weight(.medium)).lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                if teammate.profile.markerEnabled && canMutate {
-                    Button("New Marker Objective", systemImage: "flag") { objective = true }
-                        .controlSize(.small)
-                }
-                if canMutate, let record = window.conversation {
-                    Menu {
-                        Button("Rename Conversation") { rename(record) }
-                        Button("Archive Conversation") { archive(record) }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("Conversation actions")
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                }
-            }
-            .padding(.horizontal, DesktopLayout.inset)
-            .padding(.vertical, 8)
-            Divider()
             if let error {
                 IssueBanner(message: error) { Task { await load(preserveOlder: false) } }
             }
@@ -285,10 +289,13 @@ struct ConversationView: View {
             } else {
                 transcript
             }
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.Border.separator)
+                .frame(height: 0.5)
+                .accessibilityHidden(true)
             if readOnly {
                 Label("Archived conversation", systemImage: "archivebox")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(DesignTokens.Foreground.secondary)
                     .padding(DesktopLayout.gap)
             } else {
                 composer
@@ -303,9 +310,6 @@ struct ConversationView: View {
         }
         .task(id: watchKey) {
             if let active, let watchKey { await watch(active, request: watchKey.request) }
-        }
-        .sheet(isPresented: $objective) {
-            MarkerObjectiveEditor(conversation: conversation)
         }
     }
 
@@ -402,7 +406,7 @@ struct ConversationView: View {
                             if reduceMotion {
                                 reader.scrollTo("transcript-end", anchor: .bottom)
                             } else {
-                                withAnimation(.easeOut(duration: 0.18)) {
+                                withAnimation(.easeOut(duration: DesignTokens.Motion.standardDuration)) {
                                     reader.scrollTo("transcript-end", anchor: .bottom)
                                 }
                             }
@@ -417,26 +421,57 @@ struct ConversationView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: DesktopLayout.gap) {
+        HStack(alignment: .bottom, spacing: DesignTokens.Spacing.small) {
             TextField("Message \(teammate.profile.name)", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
                 .focused($composerFocused)
-                .padding(10)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: DesktopLayout.corner))
+                .font(DesignTokens.Typography.message)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(minHeight: 38)
                 .accessibilityIdentifier("conversation.composer")
             if let active {
-                Button("Stop", systemImage: "stop.fill") { Task { await stop(active) } }
+                Button {
+                    Task { await stop(active) }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DesignTokens.Interaction.primaryActionForeground)
+                        .frame(width: 30, height: 30)
+                        .background(DesignTokens.Interaction.primaryAction, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop generation")
+                .help("Stop generation")
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(!canMutate || busy)
             } else {
-                Button("Send", systemImage: "arrow.up") { Task { await send() } }
-                    .buttonStyle(.borderedProminent)
+                Button {
+                    Task { await send() }
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesignTokens.Interaction.primaryActionForeground)
+                        .frame(width: 30, height: 30)
+                        .background(DesignTokens.Interaction.primaryAction, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Send message")
+                .help("Send message")
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canMutate || busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(DesktopLayout.gap)
+        .padding(5)
+        .background(DesignTokens.Surface.controlGroup, in: RoundedRectangle(cornerRadius: 18))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18)
+                .strokeBorder(DesignTokens.Border.control, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.regular)
+        .padding(.vertical, DesignTokens.Spacing.small)
         .frame(maxWidth: DesktopLayout.readingWidth)
         .frame(maxWidth: .infinity)
     }
@@ -591,45 +626,66 @@ private struct MessageRow: View {
     let message: ChatMessage
     let name: String
 
+    private var isUser: Bool { message.role == "user" }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Text(message.role == "user" ? "You" : name)
-                    .font(.subheadline.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                if message.streaming {
-                    Text("Responding").font(.caption).foregroundStyle(.secondary)
-                } else if message.status != "completed" {
-                    Text(statusTitle(message.status)).font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 0) {
+            if isUser { Spacer(minLength: 48) }
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text(isUser ? "You" : name)
+                        .font(DesignTokens.Typography.teammateTitle.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    if message.streaming {
+                        Text("Responding")
+                            .font(DesignTokens.Typography.metadata)
+                            .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage.opacity(0.75) : DesignTokens.Foreground.secondary)
+                    } else if message.status != "completed" {
+                        Text(statusTitle(message.status))
+                            .font(DesignTokens.Typography.metadata)
+                            .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage.opacity(0.75) : DesignTokens.Foreground.secondary)
+                    }
+                    if message.replacesId != nil {
+                        Text("New attempt")
+                            .font(DesignTokens.Typography.metadata)
+                            .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage.opacity(0.75) : DesignTokens.Foreground.secondary)
+                    }
                 }
-                if message.replacesId != nil {
-                    Text("New attempt").font(.caption).foregroundStyle(.secondary)
+                if message.streaming && message.text.isEmpty {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Waiting for model response")
+                } else if isUser || message.streaming {
+                    Text(verbatim: message.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+                } else {
+                    MarkdownReply(source: message.text).equatable()
+                }
+                if let error = message.error {
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage.opacity(0.84) : DesignTokens.Foreground.secondary)
+                        .textSelection(.enabled)
+                }
+                if let source = message.attribution, !message.streaming {
+                    let usage = source.outputTokens.map { " · \($0) output tokens" } ?? ""
+                    let finish = source.finishReason == "token_limit" ? " · Output limit reached" : ""
+                    Text("\(source.modelId)\(usage)\(finish)")
+                        .font(DesignTokens.Typography.metadata)
+                        .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage.opacity(0.75) : DesignTokens.Foreground.secondary)
+                        .textSelection(.enabled)
                 }
             }
-            if message.streaming && message.text.isEmpty {
-                ProgressView().controlSize(.small).accessibilityLabel("Waiting for model response")
-            } else if message.role == "user" || message.streaming {
-                Text(verbatim: message.text).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                MarkdownReply(source: message.text).equatable()
-            }
-            if let error = message.error {
-                Text(error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if let source = message.attribution, !message.streaming {
-                let usage = source.outputTokens.map { " · \($0) output tokens" } ?? ""
-                let finish = source.finishReason == "token_limit" ? " · Output limit reached" : ""
-                Text("\(source.modelId)\(usage)\(finish)")
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
+            .foregroundStyle(isUser ? DesignTokens.Foreground.onOutgoingMessage : DesignTokens.Foreground.primary)
+            .padding(12)
+            .frame(maxWidth: isUser ? 640 : 720, alignment: .leading)
+            .background(
+                isUser ? DesignTokens.Surface.outgoingMessage : DesignTokens.Surface.message,
+                in: RoundedRectangle(cornerRadius: DesktopLayout.corner)
+            )
+            if !isUser { Spacer(minLength: 48) }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(message.role == "user" ? 12 : 0)
-        .background {
-            if message.role == "user" {
-                RoundedRectangle(cornerRadius: DesktopLayout.corner).fill(.quaternary.opacity(0.55))
-            }
-        }
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 }

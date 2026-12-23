@@ -38,7 +38,8 @@ struct TasselBotApp: App {
         WindowGroup("TasselBot", id: mainWindowID) {
             MainWindow(appDelegate: appDelegate)
         }
-        .defaultSize(width: 1050, height: 680)
+        .defaultSize(width: DesignTokens.Layout.windowDefaultWidth,
+                     height: DesignTokens.Layout.windowDefaultHeight)
         .windowResizability(.contentMinSize)
     }
 }
@@ -51,7 +52,9 @@ private struct MainWindow: View {
 
     var body: some View {
         ContentView()
-            .frame(minWidth: 760, minHeight: 520)
+            .frame(minWidth: DesignTokens.Layout.windowMinimumWidth,
+                   minHeight: DesignTokens.Layout.windowMinimumHeight)
+            .background(DesignTokens.Surface.canvas)
             .background {
                 if NativeVerification.enabled {
                     NativeDrawProbe().allowsHitTesting(false).accessibilityHidden(true)
