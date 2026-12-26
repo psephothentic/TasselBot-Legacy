@@ -1,0 +1,1 @@
+{"main-window":{"identifier":"main-window","description":"The single local workspace window. Only explicitly registered, typed application commands reach the authenticated Rust runtime; no filesystem, shell, credential, network, or runtime plugin permissions are granted to the webview.","local":true,"windows":["main"],"permissions":[]}}

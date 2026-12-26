@@ -1,0 +1,407 @@
+.avatar[data-motion-variant="1"] {
+  --avatar-blink-duration: 5.2s;
+  --avatar-blink-delay: -0.8s;
+  --avatar-idle-duration: 4.4s;
+}
+
+.avatar[data-motion-variant="2"] {
+  --avatar-blink-duration: 6.1s;
+  --avatar-blink-delay: -2.3s;
+  --avatar-idle-duration: 5.1s;
+}
+
+.avatar[data-motion-variant="3"] {
+  --avatar-blink-duration: 6.4s;
+  --avatar-blink-delay: -3.1s;
+  --avatar-idle-duration: 4.9s;
+}
+
+.avatar-body-motion {
+  transform-origin: 32px 32px;
+  transition: transform var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-eyes-motion {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-eye,
+.avatar-closed-eye,
+.avatar-wait-eye {
+  transition: opacity var(--motion-fast) var(--motion-ease-standard);
+}
+
+.avatar-transition-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.avatar-transition-exit {
+  z-index: 1;
+  animation: avatar-state-exit var(--motion-avatar-state) var(--motion-ease-standard) both;
+}
+
+.avatar-transition-current[data-transition-active="true"] {
+  z-index: 2;
+  animation: avatar-state-enter var(--motion-avatar-state) var(--motion-ease-enter) both;
+}
+
+.avatar-mouth {
+  fill: none;
+  stroke: var(--avatar-ink);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  opacity: 0;
+  transform-origin: center;
+  transition: opacity var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-state-cue {
+  pointer-events: none;
+}
+
+.avatar-state-dot {
+  fill: var(--avatar-ink);
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-state-ring {
+  fill: none;
+  stroke: var(--avatar-ink);
+  stroke-width: 1;
+  stroke-dasharray: 20 164;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-complete-mark {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity var(--motion-standard) var(--motion-ease-standard);
+}
+
+.avatar-complete-mark circle {
+  fill: var(--avatar-fill);
+  stroke: var(--avatar-ink);
+  stroke-width: 1.4;
+}
+
+.avatar-complete-mark path {
+  fill: none;
+  stroke: var(--avatar-ink);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="idle"] .avatar-body-motion {
+  animation: avatar-idle-float var(--avatar-idle-duration) var(--motion-ease-standard) infinite;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="idle"] .avatar-eyes-motion {
+  animation: avatar-blink var(--avatar-blink-duration) ease-in-out var(--avatar-blink-delay) infinite;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="thinking"] .avatar-eyes-motion {
+  animation: avatar-thinking-gaze 3.8s var(--motion-ease-standard) infinite;
+}
+
+.avatar-art[data-avatar-state="thinking"] .avatar-state-dot {
+  opacity: 0.78;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="thinking"] .avatar-state-dot {
+  animation: avatar-state-breathe 1.9s var(--motion-ease-standard) infinite;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="working"] .avatar-body-motion {
+  animation: avatar-working-bob 2.3s var(--motion-ease-standard) infinite;
+}
+
+.avatar-art[data-avatar-state="working"] .avatar-state-ring {
+  opacity: 0.48;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="working"] .avatar-state-ring {
+  animation: avatar-working-orbit 3.2s linear infinite;
+}
+
+.avatar-art[data-avatar-state="speaking"] .avatar-mouth {
+  opacity: 0.9;
+}
+
+.avatar-art[data-avatar-state="speaking"] .avatar-eye {
+  display: none;
+}
+
+.avatar-art[data-avatar-state="speaking"] .avatar-closed-eye {
+  display: block;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="speaking"] .avatar-mouth {
+  animation: avatar-speaking 1.2s ease-in-out infinite;
+}
+
+.avatar-art[data-avatar-state="waiting"] .avatar-state-dot {
+  opacity: 0.62;
+}
+
+.avatar-art[data-avatar-state="waiting"] .avatar-eye {
+  display: none;
+}
+
+.avatar-art[data-avatar-state="waiting"] .avatar-wait-eye {
+  display: block;
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="waiting"] .avatar-state-dot {
+  animation: avatar-wait-pulse 2.4s ease-in-out infinite;
+}
+
+.avatar-art[data-avatar-state="complete"] .avatar-complete-mark {
+  opacity: 1;
+}
+
+.avatar-art[data-avatar-state="offline"] .avatar-eyes-motion {
+  transform: scaleY(0.28);
+}
+
+.avatar-art[data-avatar-state="offline"] .avatar-mouth {
+  opacity: 0.45;
+  transform: scaleX(0.7);
+}
+
+.avatar-art[data-motion-active="true"][data-avatar-state="complete"] .avatar-complete-mark {
+  animation: avatar-complete-pop var(--motion-standard) var(--motion-ease-enter) both;
+}
+
+.avatar-art[data-motion-active="false"] .avatar-body-motion,
+.avatar-art[data-motion-active="false"] .avatar-eyes-motion,
+.avatar-art[data-motion-active="false"] .avatar-state-dot,
+.avatar-art[data-motion-active="false"] .avatar-state-ring,
+.avatar-art[data-motion-active="false"] .avatar-mouth,
+.avatar-art[data-motion-active="false"] .avatar-complete-mark {
+  animation-play-state: paused;
+}
+
+.avatar-art[data-motion-active="false"] .avatar-eyes-motion,
+.avatar-art[data-motion-active="false"] .avatar-mouth {
+  transition: none;
+}
+
+.inspector[data-transition-state="closing"] {
+  opacity: 0;
+  transform: translateX(7px);
+  pointer-events: none;
+}
+
+.menu-panel[data-state="open"] {
+  animation: menu-enter var(--motion-menu-exit) var(--motion-ease-enter) both;
+}
+
+.dialog-overlay[data-state="open"] {
+  animation: overlay-enter var(--motion-standard) var(--motion-ease-standard) both;
+}
+
+.dialog-panel[data-state="open"] {
+  animation: dialog-enter var(--motion-standard) var(--motion-ease-enter) both;
+}
+
+.message-row[data-arrival="true"] {
+  animation: message-enter var(--motion-standard) var(--motion-ease-enter) both;
+}
+
+.activity-row[data-motion-state="entering"],
+.approval-card[data-motion-state="entering"],
+.memory-row[data-motion-state="entering"],
+.skill-row[data-motion-state="entering"],
+.computer-handoff[data-motion-state="entering"] {
+  animation: message-enter var(--motion-standard) var(--motion-ease-enter) both;
+}
+
+@keyframes avatar-idle-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-0.8px);
+  }
+}
+
+@keyframes avatar-state-enter {
+  from {
+    opacity: 0.68;
+    transform: translateY(1px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes avatar-state-exit {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0.12;
+    transform: translateY(-1px) scale(0.992);
+  }
+}
+
+@keyframes avatar-blink {
+  0%,
+  43%,
+  48%,
+  91%,
+  100% {
+    transform: scaleY(1);
+  }
+  46% {
+    transform: scaleY(0.08);
+  }
+  94% {
+    transform: scaleY(0.16);
+  }
+}
+
+@keyframes avatar-thinking-gaze {
+  0%,
+  100% {
+    transform: translate(-0.8px, -0.7px);
+  }
+  50% {
+    transform: translate(0.8px, -1.5px);
+  }
+}
+
+@keyframes avatar-state-breathe {
+  0%,
+  100% {
+    transform: scale(0.86);
+  }
+  50% {
+    transform: scale(1);
+  }
+}
+
+@keyframes avatar-working-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.1px);
+  }
+}
+
+@keyframes avatar-working-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes avatar-speaking {
+  0%,
+  100% {
+    transform: scaleY(0.75);
+  }
+  50% {
+    transform: scaleY(1.15);
+  }
+}
+
+@keyframes avatar-wait-pulse {
+  0%,
+  100% {
+    transform: scale(0.86);
+  }
+  50% {
+    transform: scale(1.02);
+  }
+}
+
+@keyframes avatar-complete-pop {
+  from {
+    transform: scale(0.72);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes message-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes inspector-enter {
+  from {
+    opacity: 0.74;
+    transform: translateX(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes menu-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes overlay-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialog-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation: none !important;
+    transition: none !important;
+  }
+}
