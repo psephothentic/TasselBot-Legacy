@@ -31,6 +31,9 @@
   },
   "bundle": {
     "active": true,
+    "resources": {
+      "bundle-resources/tasselbot-runtime": "tasselbot-runtime"
+    },
     "targets": [
       "app"
     ],

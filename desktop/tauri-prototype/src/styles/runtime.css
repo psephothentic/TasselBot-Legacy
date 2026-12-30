@@ -82,7 +82,7 @@
 .appearance-options legend { width: 100%; margin-bottom: 8px; color: var(--foreground-secondary); font-size: 11px; }
 .appearance-options label { display: flex; align-items: center; gap: 7px; color: var(--foreground-primary); font-size: 12px; }
 .app-settings-content { display: grid; gap: 18px; }
-.app-settings-dialog { width: min(96vw, 1000px); max-height: min(820px, calc(100% - 12px)); }
+.app-settings-dialog { width: min(96vw, 1000px); max-width: min(96vw, 1000px); max-height: min(820px, calc(100% - 12px)); }
 .settings-tabs { display: flex; gap: 4px; padding-bottom: 9px; border-bottom: 1px solid var(--border-separator); }
 .settings-tabs button { min-height: 29px; padding: 0 10px; border: 0; border-radius: 7px; color: var(--foreground-secondary); background: transparent; font-size: 11px; cursor: pointer; }
 .settings-tabs button[aria-selected="true"] { color: var(--foreground-primary); background: color-mix(in srgb, var(--foreground-primary) 7%, transparent); }
@@ -160,7 +160,7 @@
 .model-token-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .model-token-limits label { display: grid; gap: 4px; color: var(--foreground-secondary); font-size: 9px; }
 
-.activity-dialog { width: min(96vw, 1000px); }
+.activity-dialog { width: min(96vw, 1000px); max-width: min(96vw, 1000px); }
 .activity-layout { display: grid; min-height: 0; max-height: min(690px, calc(100vh - 155px)); grid-template-columns: minmax(210px, 0.36fr) minmax(0, 1fr); gap: 18px; }
 .activity-list { min-height: 0; overflow-y: auto; padding-right: 10px; border-right: 1px solid var(--border-separator); }
 .activity-list-heading { display: flex; align-items: center; justify-content: space-between; }

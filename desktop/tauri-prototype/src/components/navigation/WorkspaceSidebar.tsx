@@ -3,6 +3,7 @@ import { memo, useMemo, useRef } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { ConversationRecord, TeammateRecord } from "../../runtime/contracts";
 import { TeammateRow } from "./TeammateRow";
+import { Sidebar, SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem, SidebarProvider } from "../../vendor/rakazo/ui-web";
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   selectedTeammateId,
@@ -54,18 +55,22 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const selectedConversations = conversations.filter((conversation) => !conversation.archived && conversation.teammate_id === selectedTeammateId);
   return (
-    <aside className="sidebar" aria-label="Teammate navigation">
+    <SidebarProvider className="sidebar-provider-shell">
+    <Sidebar collapsible="none" className="sidebar" aria-label="Teammate navigation">
+      <SidebarHeader className="tassel-sidebar-header">
       <header className="sidebar-topline">
         <span className="sidebar-hidden-title">Teammates</span>
         <button className="sidebar-create-control" type="button" onClick={onCreateTeammate} title="Create teammate" aria-label="Create teammate"><Plus size={21} strokeWidth={1.65} aria-hidden="true" /></button>
       </header>
       <label className="search-field"><Search size={17} strokeWidth={1.7} aria-hidden="true" /><span className="visually-hidden">Search teammates</span><input type="search" value={search} onChange={(event) => onSetSearch(event.currentTarget.value)} placeholder="Search" /></label>
+      </SidebarHeader>
+      <SidebarContent className="rakazo-sidebar-content">
       <nav className="roster-scroll" aria-label="Teammates and conversations">
-        <ul className="roster-list">
+        <SidebarMenu className="roster-list">
           {activeTeammates.map((teammate, index) => {
             const lastMessage = conversations.filter((item) => item.teammate_id === teammate.id).map((item) => lastMessageByConversation.get(item.id)).filter((value) => value !== undefined).sort((a, b) => b.at.localeCompare(a.at))[0];
             return (
-              <li key={teammate.id} className="roster-group">
+              <SidebarMenuItem key={teammate.id} className="roster-group">
                 <TeammateRow
                   rowRef={(node) => { rowsRef.current[index] = node; }}
                   teammate={teammate}
@@ -86,17 +91,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     <button type="button" className="conversation-roster-create" onClick={onCreateConversation}><Plus size={14} aria-hidden="true" /><span>New conversation</span></button>
                   </div>
                 ) : null}
-              </li>
+              </SidebarMenuItem>
             );
           })}
           {activeTeammates.length === 0 ? <li className="empty-search">{connection === "connected" ? "No teammates found" : "Runtime is disconnected"}</li> : null}
-        </ul>
+        </SidebarMenu>
       </nav>
-      <footer className="sidebar-footer">
+      </SidebarContent>
+      <SidebarFooter className="sidebar-footer">
         <button type="button" className="sidebar-tool-row" onClick={onOpenActivity}><span className="sidebar-tool-icon"><Activity size={17} strokeWidth={1.7} aria-hidden="true" /></span><span>Activity</span></button>
         <button type="button" className="sidebar-tool-row" onClick={onOpenSettings}><span className="sidebar-tool-icon"><Settings2 size={18} strokeWidth={1.7} aria-hidden="true" /></span><span>Settings</span></button>
         <div className="runtime-status" data-state={connection} role="status"><span className="runtime-status-indicator" aria-hidden="true" /><span>{connection === "connected" ? "Runtime connected" : connection === "connecting" ? "Connecting to runtime…" : "Runtime disconnected"}</span></div>
-      </footer>
-    </aside>
+      </SidebarFooter>
+    </Sidebar>
+    </SidebarProvider>
   );
 });

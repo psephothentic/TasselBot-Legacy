@@ -1,6 +1,7 @@
 import { ArrowUp, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MessageRecord } from "../../runtime/contracts";
+import { Button, Textarea } from "../../vendor/rakazo/ui-web";
 
 export function Composer({
   teammateName,
@@ -107,7 +108,8 @@ export function Composer({
       <form className="composer" onSubmit={(event) => { event.preventDefault(); void submit(); }} aria-label="Conversation message composer">
         <label className="composer-field-label">
           <span className="visually-hidden">Message {teammateName}</span>
-          <textarea
+          <Textarea
+            className="composer-input"
             ref={textareaRef}
             value={draft}
             onChange={(event) => setDraft(event.currentTarget.value)}
@@ -129,10 +131,10 @@ export function Composer({
           />
         </label>
         <div className="composer-action-slot" data-active={active}>
-          {active ? <button type="button" className="composer-stop-control" onClick={() => void stop()} aria-label="Stop generation" title="Stop generation"><Square size={13} fill="currentColor" aria-hidden="true" /><span>Stop</span></button> : (
-            <button type="submit" className="composer-send-control" disabled={!draft.trim() || disabled || submitting} aria-label="Send message" title="Send message">
+          {active ? <Button type="button" variant="ghost" size="sm" className="composer-stop-control" onClick={() => void stop()} aria-label="Stop generation" title="Stop generation"><Square size={13} fill="currentColor" aria-hidden="true" /><span>Stop</span></Button> : (
+            <Button type="submit" variant="ghost" size="icon-lg" className="composer-send-control" disabled={!draft.trim() || disabled || submitting} aria-label="Send message" title="Send message">
               <ArrowUp size={19} strokeWidth={2.1} aria-hidden="true" />
-            </button>
+            </Button>
           )}
         </div>
       </form>

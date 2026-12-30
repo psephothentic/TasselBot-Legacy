@@ -30,7 +30,7 @@ function AppSettingsDialog({
 }) {
   const [tab, setTab] = useState<"general" | "models">("general");
   return (
-    <Dialog title="Settings" description="Appearance and local runtime status." onClose={onClose} className="app-settings-dialog">
+    <Dialog title="Settings" description="Appearance and local runtime status." onClose={onClose} className="app-settings-dialog" size="xl">
       {() => <div className="app-settings-content">
         <div className="settings-tabs" role="tablist" aria-label="Settings sections">
           <button type="button" role="tab" aria-selected={tab === "general"} onClick={() => setTab("general")}>General</button>

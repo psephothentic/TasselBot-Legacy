@@ -1,55 +1,183 @@
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
 use tasselbot_protocol::{
     ConversationCursor, MessagePart, RepeatMode, Request, Response, TeammateProfile,
 };
-use tasselbot_runtime::{RuntimePaths, client::IpcClient};
-use tauri::State;
+use tasselbot_runtime::{client::IpcClient, RuntimePaths};
+use tauri::{Manager, State};
+use tokio::sync::Mutex as AsyncMutex;
+
+mod runtime_startup;
 
 struct RuntimeBridge {
-    client: Option<IpcClient>,
-    path_error: Option<String>,
+    paths: Result<RuntimePaths, String>,
+    runtime_executable: Result<PathBuf, String>,
+    child: Mutex<Option<Child>>,
+    startup: AsyncMutex<()>,
 }
 
 impl RuntimeBridge {
-    fn new() -> Self {
-        match resolve_runtime_paths() {
-            Ok(paths) => Self {
-                client: Some(IpcClient::new(&paths)),
-                path_error: None,
-            },
-            Err(error) => Self {
-                client: None,
-                path_error: Some(error),
-            },
+    fn new(app: &tauri::AppHandle) -> Self {
+        let target_dir = option_env!("TASSELBOT_TARGET_DIR")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target")));
+        let resource_dir = app.path().resource_dir().ok();
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let runtime_executable = crate::runtime_startup::resolve_runtime_executable(
+            resource_dir.as_deref(),
+            target_dir.as_deref(),
+            profile,
+        );
+
+        Self {
+            paths: resolve_runtime_paths(),
+            runtime_executable,
+            child: Mutex::new(None),
+            startup: AsyncMutex::new(()),
         }
     }
 
-    fn client(&self) -> Result<&IpcClient, String> {
-        self.client.as_ref().ok_or_else(|| {
-            self.path_error
-                .clone()
-                .unwrap_or_else(|| "The local runtime path is unavailable.".into())
-        })
+    fn paths(&self) -> Result<&RuntimePaths, String> {
+        self.paths.as_ref().map_err(Clone::clone)
+    }
+
+    fn client(&self) -> Result<IpcClient, String> {
+        Ok(IpcClient::new(self.paths()?))
+    }
+
+    fn has_live_child(&self) -> Result<bool, String> {
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| "The local runtime process state is unavailable.".to_owned())?;
+        let Some(process) = child.as_mut() else {
+            return Ok(false);
+        };
+        if process
+            .try_wait()
+            .map_err(|_| "The local runtime process could not be inspected.".to_owned())?
+            .is_some()
+        {
+            *child = None;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn ensure_runtime(&self) -> Result<(), String> {
+        let client = self.client()?;
+        if runtime_is_ready(&client).await {
+            return Ok(());
+        }
+        let _startup = self.startup.lock().await;
+        if runtime_is_ready(&client).await {
+            return Ok(());
+        }
+
+        // A managed process that no longer answers authenticated health is stale. Stop only the
+        // child this host created, then start one replacement; never repeat the caller's request.
+        if self.has_live_child()? {
+            self.stop_child();
+        }
+
+        for _ in 0..5 {
+            if runtime_is_ready(&client).await {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let executable = self.runtime_executable.as_ref().map_err(Clone::clone)?;
+        if !executable.is_file() {
+            return Err("The packaged TasselBot runtime executable is missing. Rebuild or reinstall TasselBot.".into());
+        }
+        let paths = self.paths()?;
+        let child = Command::new(executable)
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
+            .arg("--runtime-dir")
+            .arg(&paths.ipc_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "TasselBot could not start its packaged local runtime.".to_owned())?;
+        {
+            let mut current = self
+                .child
+                .lock()
+                .map_err(|_| "The local runtime process state is unavailable.".to_owned())?;
+            *current = Some(child);
+        }
+
+        for _ in 0..100 {
+            if runtime_is_ready(&client).await {
+                return Ok(());
+            }
+            if !self.has_live_child()? {
+                // Another authorized runtime may have won directory ownership while this
+                // process was starting. Accept it only after the authenticated health probe.
+                if runtime_is_ready(&client).await {
+                    return Ok(());
+                }
+                return Err("The local runtime exited before it became ready. Check workspace storage access and relaunch TasselBot.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        self.stop_child();
+        Err("The local runtime did not become ready. Check workspace storage access and relaunch TasselBot.".into())
+    }
+
+    fn stop_child(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(mut process) = child.take() {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        }
     }
 }
 
-fn configured_path(key: &str, packaged: Option<&str>) -> Option<PathBuf> {
-    env::var_os(key)
-        .or_else(|| packaged.map(OsString::from))
-        .map(PathBuf::from)
+impl Drop for RuntimeBridge {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+
+async fn runtime_is_ready(client: &IpcClient) -> bool {
+    matches!(
+        client
+            .clone()
+            .with_request_deadline(Duration::from_millis(250))
+            .request(Request::Health)
+            .await,
+        Ok(Response::Health { .. })
+    )
 }
 
 fn resolve_runtime_paths() -> Result<RuntimePaths, String> {
     RuntimePaths::resolve_with_runtime_dir(
-        configured_path("TASSELBOT_DATA_DIR", option_env!("TASSELBOT_DATA_DIR")),
-        configured_path("TASSELBOT_RUNTIME_DIR", option_env!("TASSELBOT_RUNTIME_DIR")),
-        configured_path("TASSELBOT_SOCKET_PATH", option_env!("TASSELBOT_SOCKET_PATH"))
+        env::var_os("TASSELBOT_DATA_DIR").map(PathBuf::from),
+        env::var_os("TASSELBOT_RUNTIME_DIR").map(PathBuf::from),
+        env::var_os("TASSELBOT_SOCKET_PATH")
+            .map(PathBuf::from)
             .or_else(|| env::var_os("TASSELBOT_RUNTIME_SOCKET").map(PathBuf::from)),
     )
     .map_err(|_| "The configured local runtime path is invalid for this system.".into())
 }
 
 async fn runtime_request(bridge: &RuntimeBridge, request: Request) -> Result<Response, String> {
+    bridge.ensure_runtime().await?;
     bridge
         .client()?
         .request(request)
@@ -100,7 +228,14 @@ async fn list_conversations(
     teammate_id: String,
     before: Option<ConversationCursor>,
 ) -> Result<Response, String> {
-    runtime_request(&bridge, Request::ListConversations { teammate_id, before }).await
+    runtime_request(
+        &bridge,
+        Request::ListConversations {
+            teammate_id,
+            before,
+        },
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -238,7 +373,10 @@ async fn upsert_model_connection(
 ) -> Result<Response, String> {
     runtime_request(
         &bridge,
-        Request::UpsertModelConnection { connection, api_key },
+        Request::UpsertModelConnection {
+            connection,
+            api_key,
+        },
     )
     .await
 }
@@ -248,7 +386,11 @@ async fn disconnect_model_connection(
     bridge: State<'_, RuntimeBridge>,
     connection_id: String,
 ) -> Result<Response, String> {
-    runtime_request(&bridge, Request::DisconnectModelConnection { connection_id }).await
+    runtime_request(
+        &bridge,
+        Request::DisconnectModelConnection { connection_id },
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -291,7 +433,14 @@ async fn set_teammate_model(
     teammate_id: String,
     target: Option<serde_json::Value>,
 ) -> Result<Response, String> {
-    runtime_request(&bridge, Request::SetTeammateModel { teammate_id, target }).await
+    runtime_request(
+        &bridge,
+        Request::SetTeammateModel {
+            teammate_id,
+            target,
+        },
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -300,7 +449,14 @@ async fn save_model_card(
     connection_id: String,
     card: serde_json::Value,
 ) -> Result<Response, String> {
-    runtime_request(&bridge, Request::SaveModelCard { connection_id, card }).await
+    runtime_request(
+        &bridge,
+        Request::SaveModelCard {
+            connection_id,
+            card,
+        },
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -312,10 +468,7 @@ async fn discover_models(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn list_objectives(
-    bridge: State<'_, RuntimeBridge>,
-    limit: u32,
-) -> Result<Response, String> {
+async fn list_objectives(bridge: State<'_, RuntimeBridge>, limit: u32) -> Result<Response, String> {
     runtime_request(&bridge, Request::ListObjectives { limit }).await
 }
 
@@ -438,8 +591,11 @@ async fn create_conversation_objective(
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .manage(RuntimeBridge::new())
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            app.manage(RuntimeBridge::new(app.handle()));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             runtime_health,
             list_teammates,
@@ -479,6 +635,14 @@ pub fn run() {
             complete_run,
             create_conversation_objective
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TasselBot desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building TasselBot desktop");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(bridge) = app_handle.try_state::<RuntimeBridge>() {
+                bridge.stop_child();
+            }
+        }
+    });
 }

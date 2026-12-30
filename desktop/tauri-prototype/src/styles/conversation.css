@@ -165,6 +165,11 @@
   user-select: text;
 }
 
+.message-markdown-loading {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .markdown-content > :first-child { margin-top: 0; }
 .markdown-content > :last-child { margin-bottom: 0; }
 .markdown-content h3,
