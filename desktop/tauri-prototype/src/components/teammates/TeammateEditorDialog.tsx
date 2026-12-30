@@ -83,6 +83,7 @@ export function TeammateEditorDialog({
       description="Profile and avatar settings are saved by the local Rust runtime."
       onClose={onClose}
       className="teammate-editor-dialog"
+      size="md"
     >
       {(requestClose) => (
         <form className="teammate-editor-form" onSubmit={(event) => void submit(event, requestClose)}>
@@ -94,21 +95,45 @@ export function TeammateEditorDialog({
               <small>Preview · idle</small>
             </section>
             <div className="teammate-editor-fields">
-              <label className="teammate-editor-field"><span>Name</span><input autoComplete="off" autoFocus data-dialog-initial-focus maxLength={48} required value={profile.name} onChange={(event) => setProfile((current) => ({ ...current, name: event.currentTarget.value }))} /></label>
-              <label className="teammate-editor-field"><span>Role</span><input autoComplete="off" maxLength={64} required value={profile.role} onChange={(event) => setProfile((current) => ({ ...current, role: event.currentTarget.value }))} /></label>
-              <label className="teammate-editor-field"><span>Description</span><textarea maxLength={500} rows={2} value={profile.description} onChange={(event) => setProfile((current) => ({ ...current, description: event.currentTarget.value }))} /></label>
-              <label className="teammate-editor-field"><span>Instructions</span><textarea maxLength={12000} rows={4} value={profile.instructions} onChange={(event) => setProfile((current) => ({ ...current, instructions: event.currentTarget.value }))} /></label>
-              <fieldset className="teammate-avatar-colors"><legend>Avatar</legend><div className="avatar-choice-grid">{avatarChoices.map((item) => (
-                <label className="teammate-color-choice" key={item.id}>
-                  <input type="radio" name="avatar-style" value={item.id} checked={avatarId === item.id} onChange={() => setAvatarId(item.id)} />
-                  <span className="teammate-color-swatch" data-avatar-tone={item.tone} aria-hidden="true" /><span>{item.label} · {item.shape}</span>
-                </label>
-              ))}</div></fieldset>
+              <label className="teammate-editor-field"><span>Name</span><input autoComplete="off" autoFocus data-dialog-initial-focus maxLength={48} required value={profile.name} onChange={(event) => {
+                const name = event.currentTarget.value;
+                setProfile((current) => ({ ...current, name }));
+              }} /></label>
+              <label className="teammate-editor-field"><span>Role</span><input autoComplete="off" maxLength={64} required value={profile.role} onChange={(event) => {
+                const role = event.currentTarget.value;
+                setProfile((current) => ({ ...current, role }));
+              }} /></label>
+              <label className="teammate-editor-field"><span>Description</span><textarea maxLength={500} rows={2} value={profile.description} onChange={(event) => {
+                const description = event.currentTarget.value;
+                setProfile((current) => ({ ...current, description }));
+              }} /></label>
+              <label className="teammate-editor-field"><span>Instructions</span><textarea maxLength={12000} rows={4} value={profile.instructions} onChange={(event) => {
+                const instructions = event.currentTarget.value;
+                setProfile((current) => ({ ...current, instructions }));
+              }} /></label>
+              <fieldset className="teammate-avatar-colors"><legend>Avatar</legend><div className="avatar-choice-grid" role="group" aria-label="Choose an avatar">
+                {avatarChoices.map((item) => (
+                  <button
+                    className="teammate-color-choice"
+                    type="button"
+                    key={item.id}
+                    aria-label={`${item.label} avatar`}
+                    aria-pressed={avatarId === item.id}
+                    onClick={() => setAvatarId(item.id)}
+                  >
+                    <Avatar teammate={{ ...preview, profile: { ...preview.profile, avatar: item.id } }} size="small" previewAvatar={avatarPresentation(item.id)} activitySource="preview" />
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div></fieldset>
               <label className="teammate-editor-field"><span>Model override</span><select value={modelOverride ? `${modelOverride.connection}\u0000${modelOverride.model}` : ""} disabled={!overrideLoaded} onChange={(event) => {
                 const next = modelTargets.find((target) => `${target.connection}\u0000${target.model}` === event.currentTarget.value) ?? null;
                 setModelOverride(next);
               }}><option value="">Use main model routing</option>{modelTargets.map((target) => <option key={`${target.connection}-${target.model}`} value={`${target.connection}\u0000${target.model}`}>{target.connection} · {target.model}</option>)}</select><small className="model-override-note">Conversation requests use this explicit model when selected. It will not fall back to another model.</small></label>
-              <label className="teammate-marker-toggle"><input type="checkbox" checked={profile.marker_enabled} onChange={(event) => setProfile((current) => ({ ...current, marker_enabled: event.currentTarget.checked }))} /><span>Enable marker-based objective actions</span></label>
+              <label className="teammate-marker-toggle"><input type="checkbox" checked={profile.marker_enabled} onChange={(event) => {
+                const markerEnabled = event.currentTarget.checked;
+                setProfile((current) => ({ ...current, marker_enabled: markerEnabled }));
+              }} /><span>Enable marker-based objective actions</span></label>
             </div>
           </div>
           {error ? <p className="form-error" role="alert">{error}</p> : null}

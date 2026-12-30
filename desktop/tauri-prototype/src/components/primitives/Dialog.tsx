@@ -1,118 +1,64 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { ReactNode, PointerEvent as ReactPointerEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { ReactNode } from "react";
 import { useExitPresence } from "../../hooks/useExitPresence";
+import { Dialog as RakazoDialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../../vendor/rakazo/ui-web";
 
 const dialogExitDurationMs = 180;
 
+/** Rakazo's Base UI dialog handles focus trapping, restoration, Escape and backdrop dismissal. */
 export function Dialog({
   title,
   description,
   onClose,
   children,
   className = "",
+  size = "default",
 }: {
   title: string;
   description?: string;
   onClose: () => void;
   children: (requestClose: () => void) => ReactNode;
   className?: string;
+  size?: "default" | "md" | "lg" | "xl" | "2xl";
 }) {
-  const titleId = useId();
-  const descriptionId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
   const closeNotifiedRef = useRef(false);
   const [open, setOpen] = useState(true);
   const mounted = useExitPresence(open, dialogExitDurationMs);
 
   useEffect(() => {
-    if (!mounted) return;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const firstControl = panelRef.current?.querySelector<HTMLElement>(
-      "[data-dialog-initial-focus], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])",
-    );
-    (firstControl ?? panelRef.current)?.focus();
-    return () => {
-      previousFocus?.focus();
-    };
-  }, [mounted]);
-
-  useEffect(() => {
-    if (mounted || open || closeNotifiedRef.current) return;
-    closeNotifiedRef.current = true;
-    onClose();
+    if (open) {
+      closeNotifiedRef.current = false;
+      return;
+    }
+    if (!mounted && !closeNotifiedRef.current) {
+      closeNotifiedRef.current = true;
+      onClose();
+    }
   }, [mounted, onClose, open]);
 
-  function requestClose() {
-    if (!open) return;
-    setOpen(false);
-  }
-
-  function onBackdropPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.target === event.currentTarget) requestClose();
-  }
-
-  function onPanelKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      requestClose();
-      return;
-    }
-    if (!open || event.key !== "Tab") return;
-
-    const controls = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>(
-        "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
-      ),
-    ).filter((element) => !element.closest("[hidden]"));
-    const first = controls[0];
-    const last = controls.at(-1);
-    if (!first || !last) {
-      event.preventDefault();
-      event.currentTarget.focus();
-      return;
-    }
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
+  const requestClose = () => setOpen(false);
   if (!mounted) return null;
 
   return (
-    <div
-      className="dialog-overlay"
-      data-state={open ? "open" : "closing"}
-      aria-hidden={!open}
-      onPointerDown={onBackdropPointerDown}
-    >
-      <div
-        ref={panelRef}
-        className={"dialog-panel " + className}
-        data-state={open ? "open" : "closing"}
-        role="dialog"
-        aria-modal={open}
-        aria-labelledby={titleId}
-        aria-describedby={description ? descriptionId : undefined}
-        aria-hidden={!open}
-        inert={!open}
-        tabIndex={-1}
-        onKeyDown={onPanelKeyDown}
+    <RakazoDialog open={open} onOpenChange={setOpen}>
+      <DialogContent
+        size={size}
+        showCloseButton={false}
+        overlayClassName="dialog-overlay"
+        className={`dialog-panel ${className}`}
       >
-        <header className="dialog-header">
+        <DialogHeader className="dialog-header">
           <div>
-            <h2 id={titleId}>{title}</h2>
-            {description ? <p id={descriptionId}>{description}</p> : null}
+            <DialogTitle className="dialog-title">{title}</DialogTitle>
+            {description ? <DialogDescription className="dialog-description">{description}</DialogDescription> : null}
           </div>
-          <button type="button" className="dialog-close-control" onClick={requestClose} aria-label="Close dialog" title="Close dialog"><X size={16} strokeWidth={1.7} aria-hidden="true" /></button>
-        </header>
+          <DialogClose render={<button type="button" className="dialog-close-control" aria-label="Close dialog" title="Close dialog" />}>
+            <X size={16} strokeWidth={1.7} aria-hidden="true" />
+          </DialogClose>
+        </DialogHeader>
         {children(requestClose)}
-      </div>
-    </div>
+      </DialogContent>
+    </RakazoDialog>
   );
 }

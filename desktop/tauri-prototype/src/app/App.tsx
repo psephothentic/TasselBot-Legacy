@@ -30,7 +30,7 @@ function AppSettingsDialog({
 }) {
   const [tab, setTab] = useState<"general" | "models">("general");
   return (
-    <Dialog title="Settings" description="Appearance and local runtime status." onClose={onClose} className="app-settings-dialog">
+    <Dialog title="Settings" description="Appearance and local runtime status." onClose={onClose} className="app-settings-dialog" size="xl">
       {() => <div className="app-settings-content">
         <div className="settings-tabs" role="tablist" aria-label="Settings sections">
           <button type="button" role="tab" aria-selected={tab === "general"} onClick={() => setTab("general")}>General</button>
@@ -179,9 +179,9 @@ export function App() {
         </> : (
           <section className="workspace-unavailable" aria-live="polite">
             <div className="workspace-unavailable-mark" aria-hidden="true">T</div>
-            <h1>{workspace.connection === "connected" ? "Your teammates" : "TasselBot runtime unavailable"}</h1>
-            <p>{workspace.connection === "connected" ? "Create a teammate to start a durable conversation." : "The workspace connects only to the authenticated local Rust runtime. Start it and try again."}</p>
-            {workspace.connection === "connected" ? <button className="primary-button" type="button" onClick={() => setEditorMode("create")}>Create teammate</button> : <button className="primary-button" type="button" onClick={() => void workspace.refresh()}>Reconnect</button>}
+            <h1>{workspace.connection === "connected" ? "Your teammates" : workspace.connection === "connecting" ? "Connecting to TasselBot" : "TasselBot runtime unavailable"}</h1>
+            <p>{workspace.connection === "connected" ? "Create a teammate to start a durable conversation." : workspace.connection === "connecting" ? "Starting or checking the authenticated local Rust runtime…" : "The local Rust runtime is unavailable. Your saved workspace remains on this device."}</p>
+            {workspace.connection === "connected" ? <button className="primary-button" type="button" onClick={() => setEditorMode("create")}>Create teammate</button> : workspace.connection === "disconnected" ? <button className="primary-button" type="button" onClick={() => void workspace.refresh()}>Reconnect</button> : null}
             {workspace.error ? <p className="workspace-error" role="status">{workspace.error}</p> : null}
           </section>
         )}

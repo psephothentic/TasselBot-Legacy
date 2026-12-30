@@ -3460,6 +3460,7 @@ dependencies = [
  "tasselbot-runtime",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]

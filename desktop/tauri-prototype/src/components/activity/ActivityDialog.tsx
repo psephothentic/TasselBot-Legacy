@@ -102,7 +102,7 @@ export function ActivityDialog({ onClose }: { onClose: () => void }) {
     finally { setWorking(false); }
   }
 
-  return <Dialog title="Activity" description="Persisted marker objectives, run status, approvals and evidence." onClose={onClose} className="activity-dialog">
+  return <Dialog title="Activity" description="Persisted marker objectives, run status, approvals and evidence." onClose={onClose} className="activity-dialog" size="xl">
     {() => <div className="activity-layout">
       <nav className="activity-list" aria-label="Objectives">
         <div className="activity-list-heading"><h2>Objectives</h2><button type="button" className="quiet-button" onClick={() => void refreshObjectives()} aria-label="Refresh objectives"><RefreshCw size={14} /></button></div>

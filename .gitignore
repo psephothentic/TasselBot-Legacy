@@ -1,4 +1,6 @@
 /target/
+/builds/
 /desktop/macos/.build/
+/desktop/tauri-prototype/src-tauri/bundle-resources/
 /dist/
 .DS_Store

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { avatarPresentation, avatarString, teammateActivity } from "../src/runtime/contracts.ts";
+import { TASSEL_SHAPE_FOR_AVATAR } from "../src/components/teammates/avatarAdapter.ts";
 import { isCurrentSelection, mergeMessagesByRevision, reconcileConversationPage } from "../src/runtime/messageState.ts";
 import type { MessageRecord } from "../src/runtime/contracts.ts";
 
@@ -54,8 +55,18 @@ test("avatar customization round-trips the current silhouette and approved palet
   const avatar = avatarString("triangle", "#EC712D");
   assert.equal(avatar, "compass.drawing");
   assert.deepEqual(avatarPresentation(avatar), { shape: "triangle", color: "#EC712D", tone: "orange-red" });
-  assert.deepEqual(avatarPresentation(avatarString("orb", "#EA4245")), { shape: "orb", color: "#EA4245", tone: "red" });
+  assert.equal(avatarString("orb", "#EA4245"), "person.crop.circle", "the runtime only persists its supported avatar IDs");
+  assert.deepEqual(avatarPresentation("person.crop.circle"), { shape: "orb", color: "#895CF5", tone: "purple" });
   assert.deepEqual(avatarPresentation("leaf"), { shape: "drop", color: "#5BC67A", tone: "green" });
+});
+
+test("all durable avatar identities map to distinct authored Old Tassel silhouettes", () => {
+  const mapped = Object.values(TASSEL_SHAPE_FOR_AVATAR);
+  assert.equal(mapped.length, 7);
+  assert.equal(new Set(mapped).size, mapped.length);
+  assert.equal(TASSEL_SHAPE_FOR_AVATAR.orb, "halo");
+  assert.equal(TASSEL_SHAPE_FOR_AVATAR.drop, "leaf");
+  assert.equal(TASSEL_SHAPE_FOR_AVATAR.triangle, "solstice");
 });
 
 test("teammate activity is derived from runtime state only", () => {

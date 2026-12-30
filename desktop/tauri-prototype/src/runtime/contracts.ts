@@ -208,7 +208,6 @@ export const avatarChoices: readonly { id: string; label: string; shape: AvatarS
   { id: "terminal", label: "Terminal", shape: "square", color: "#3B82F6", tone: "blue" },
   { id: "compass.drawing", label: "Compass", shape: "triangle", color: "#EC712D", tone: "orange-red" },
   { id: "lightbulb", label: "Idea", shape: "cloud", color: "#55B9A7", tone: "teal" },
-  { id: "heart.fill", label: "Heart", shape: "orb", color: "#EA4245", tone: "red" },
 ];
 
 const avatarColors: ReadonlyArray<{ value: string; tone: AvatarTone }> = [

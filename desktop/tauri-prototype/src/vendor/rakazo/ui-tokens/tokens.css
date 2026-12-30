@@ -1,0 +1,58 @@
+/* Vendored from Rakazo at bc27b42d7e90795f964dedb69f84bbfe762c6af0; see vendor/rakazo/UPSTREAM.md for Apache-2.0 licensing and local adaptations. */
+/* TasselBot semantic aliases over the approved light/dark palette. */
+:root {
+  --background: var(--surface-canvas);
+  --dialog: var(--surface-dialog);
+  --foreground: var(--foreground-primary);
+  --card: var(--surface-inspector);
+  --card-foreground: var(--foreground-primary);
+  --popover: var(--surface-menu);
+  --popover-foreground: var(--foreground-primary);
+  --glass-fill: var(--surface-control);
+  --glass-stroke: var(--border-control);
+  --primary: var(--control-primary);
+  --primary-foreground: var(--control-primary-foreground);
+  --primary-hover: color-mix(in srgb, var(--control-primary) 88%, transparent);
+  --primary-disabled: color-mix(in srgb, var(--control-primary) 52%, transparent);
+  --secondary: var(--control-secondary);
+  --secondary-foreground: var(--foreground-primary);
+  --chat-user: var(--surface-user-message);
+  --chat-user-foreground: var(--foreground-user-message);
+  --muted: var(--surface-message);
+  --muted-foreground: var(--foreground-secondary);
+  --faint-foreground: var(--foreground-tertiary);
+  --accent: var(--surface-selection);
+  --accent-foreground: var(--foreground-selected);
+  --destructive: #c63e4e;
+  --destructive-fill: #a9283a;
+  --destructive-foreground: #ffffff;
+  --border: var(--border-control);
+  --input: var(--border-control);
+  --ring: var(--interaction-focus);
+  --sidebar: var(--surface-sidebar);
+  --sidebar-foreground: var(--foreground-primary);
+  --sidebar-border: var(--border-separator);
+  --sidebar-accent: var(--surface-selection);
+  --sidebar-accent-foreground: var(--foreground-selected);
+  --link: var(--interaction-focus);
+  --favicon-plate: var(--surface-control);
+  --success: #39764f;
+  --warning: #9a6b28;
+  --status-working: #4a7bc4;
+  --unread: #4a7bc4;
+  --overlay: rgb(0 0 0 / 0.48);
+  --scrollbar: rgb(120 120 120 / 0.42);
+  --scrollbar-hover: rgb(120 120 120 / 0.68);
+  --radius: var(--radius-control);
+}
+
+:root[data-theme="dark"] {
+  --destructive: #ff7477;
+  --destructive-fill: #bc3444;
+  --success: #62ae7d;
+  --warning: #c99a52;
+  --status-working: #79a4e2;
+  --unread: #79a4e2;
+  --scrollbar: rgb(190 190 190 / 0.36);
+  --scrollbar-hover: rgb(210 210 210 / 0.58);
+}

@@ -52,8 +52,7 @@ export const MessageItem = memo(function MessageItem({
     >
       <div className="message-content-wrap">
         <div className={`message-bubble ${isUser ? "user-bubble" : "assistant-bubble"} ${message.status === "streaming" ? "message-streaming" : ""}`}>
-          {text ? message.status === "streaming" ? <p className="streaming-text">{text}</p> : <MarkdownContent source={text} /> : null}
-          {message.status === "streaming" && text ? <span className="streaming-caret" aria-hidden="true" /> : null}
+          {text ? <MarkdownContent source={text} streaming={message.status === "streaming"} /> : null}
           {message.status === "streaming" && !text ? <span className="typing-indicator" aria-label={`${teammate.profile.name} is responding`} role="status"><i /><i /><i /></span> : null}
           {message.status === "failed" || message.status === "interrupted" || message.status === "cancelled" ? (
             <p className="message-error" role="status">{message.error || (message.status === "cancelled" ? "Generation stopped." : "The response was interrupted.")}</p>
